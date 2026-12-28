@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useRef, useState, useTransition } from "react";
+import React, { useEffect, useState, useTransition } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { loginAdmin } from "@/app/actions/admin-auth";
@@ -10,10 +10,6 @@ const STORAGE_TOKEN_KEY = "las_marias_qr_token";
 export default function HomeEntryPage() {
   const router = useRouter();
   const [tieneToken, setTieneToken] = useState(false);
-  const toquesLogoRef = useRef<{ count: number; timer: number | null }>({
-    count: 0,
-    timer: null,
-  });
 
   // Modal de PIN para "Acceso caja"
   const [mostrarModalPin, setMostrarModalPin] = useState(false);
@@ -25,20 +21,6 @@ export default function HomeEntryPage() {
     const saved = window.localStorage.getItem(STORAGE_TOKEN_KEY);
     setTieneToken(Boolean(saved && saved.trim().length > 0));
   }, []);
-
-  const handleLogoTap = () => {
-    const ref = toquesLogoRef.current;
-    ref.count += 1;
-    if (ref.timer) window.clearTimeout(ref.timer);
-    if (ref.count >= 5) {
-      ref.count = 0;
-      router.push("/admin");
-      return;
-    }
-    ref.timer = window.setTimeout(() => {
-      ref.count = 0;
-    }, 1500);
-  };
 
   const abrirModalCaja = () => {
     setErrorPin(null);
@@ -65,18 +47,11 @@ export default function HomeEntryPage() {
   return (
     <main className="flex min-h-screen flex-col items-center justify-center bg-[#f9f6ee] px-5 py-10 text-stone-900">
       <div className="w-full max-w-md rounded-3xl border border-[#2f4b26]/15 bg-white p-7 text-center shadow-sm">
-        <button
-          type="button"
-          onClick={handleLogoTap}
-          aria-label="Logo Las María's"
-          className="mx-auto mb-4 block rounded-full focus:outline-none"
-        >
-          <img
-            src="/icon-192x192.png"
-            alt="Logo Las María's"
-            className="h-24 w-24 rounded-full object-contain shadow-sm"
-          />
-        </button>
+        <img
+          src="/icon-192x192.png"
+          alt="Logo Las María's"
+          className="mx-auto mb-4 h-24 w-24 rounded-full object-contain shadow-sm"
+        />
 
         <p className="text-xs font-semibold uppercase tracking-[0.2em] text-[#e35d20]">
           Sabores sin Gluten
