@@ -2,34 +2,83 @@
 
 import { getSupabaseAdmin } from "@/lib/supabase-admin";
 import { verificarSesionAdmin } from "@/app/actions/admin-auth";
-import { decodificarPedidoQr } from "@/lib/pedido-qr";
 import {
-  DNI_REGEX,
   normalizarDni,
+  normalizarModeloTarjeta,
   type ClienteResumen,
 } from "@/lib/fidelidad-utils";
 
-export interface ProductoCaja {
-  id: string;
-  nombre: string;
-  precio: number;
-  categoria: string | null;
-}
-
-export interface PedidoQrResuelto {
-  cliente: ClienteResumen | null;
-  cantidades: Record<string, number>;
-  totalCalculado: number;
-  resumenItems: string;
-  itemsFaltantes: number;
-}
-
 const CAMPOS_CLIENTE_CAJA =
-  "id, codigo_socio, qr_token, dni, nombre, apellido, email, puntos_actuales";
+  "id, codigo_socio, qr_token, dni, nombre, apellido, email, puntos_actuales, modelo_tarjeta";
 
-export async function obtenerProductosCaja(): Promise<{
+function mapearClienteCaja(row: {
+  id: string;
+  codigo_socio: number;
+  qr_token: string;
+  dni: string;
+  nombre: string | null;
+  apellido: string | null;
+  email: string | null;
+  puntos_actuales: number;
+  modelo_tarjeta?: number | null;
+}): ClienteResumen {
+  return {
+    id: row.id,
+    codigo_socio: row.codigo_socio,
+    qr_token: row.qr_token,
+    dni: row.dni,
+    nombre: row.nombre ?? "",
+    apellido: row.apellido ?? "",
+    email: row.email,
+    puntos_actuales: row.puntos_actuales,
+    modelo_tarjeta: normalizarModeloTarjeta(row.modelo_tarjeta),
+  };
+}
+
+export async function buscarClienteAdminCaja(
+  busqueda: string
+): Promise<{ ok: boolean; cliente?: ClienteResumen; error?: string }> {
+  const autorizado = await verificarSesionAdmin();
+  if (!autorizado) {
+    return { ok: false, error: "Sesión de caja no autorizada." };
+  }
+
+  const limpio = busqueda.trim();
+  if (!limpio) {
+    return { ok: false, error: "Ingresá DNI o número de socio." };
+  }
+
+  const supabase = getSupabaseAdmin();
+  const dni = normalizarDni(limpio);
+
+  const query = dni
+    ? supabase
+        .from("clientes")
+        .select(CAMPOS_CLIENTE_CAJA)
+        .eq("dni", dni)
+        .maybeSingle()
+    : supabase
+        .from("clientes")
+        .select(CAMPOS_CLIENTE_CAJA)
+        .eq("codigo_socio", Number(limpio))
+        .maybeSingle();
+
+  const { data, error } = await query;
+  if (error || !data) {
+    return { ok: false, error: "No se encontró el socio." };
+  }
+
+  return { ok: true, cliente: mapearClienteCaja(data) };
+}
+
+export async function resolverPedidoQrCaja(payload: string): Promise<{
   ok: boolean;
-  productos?: ProductoCaja[];
+  pedido?: {
+    cliente: ClienteResumen | null;
+    cantidades: Record<string, number>;
+    totalCalculado: number;
+    resumenItems: string;
+  };
   error?: string;
 }> {
   const autorizado = await verificarSesionAdmin();
@@ -37,144 +86,57 @@ export async function obtenerProductosCaja(): Promise<{
     return { ok: false, error: "Sesión de caja no autorizada." };
   }
 
-  const supabase = getSupabaseAdmin();
-  const { data, error } = await supabase
-    .from("productos")
-    .select("id, nombre, precio, categoria")
-    .eq("disponible", true)
-    .order("nombre", { ascending: true });
-
-  if (error) {
-    return { ok: false, error: "No se pudieron cargar los productos." };
+  // Formato esperado: LMORD|<qr_token opcional>|<id:cant,id:cant>
+  const partes = payload.trim().split("|");
+  if (partes.length < 2 || partes[0].toUpperCase() !== "LMORD") {
+    return { ok: false, error: "QR de pedido inválido." };
   }
 
-  return { ok: true, productos: data ?? [] };
-}
+  const tokenSocio = partes.length >= 3 ? partes[1].trim() : "";
+  const rawItems = partes.length >= 3 ? partes[2] : partes[1];
 
-export async function buscarClienteAdminCaja(
-  consulta: string
-): Promise<{ ok: boolean; cliente?: ClienteResumen; error?: string }> {
-  const autorizado = await verificarSesionAdmin();
-  if (!autorizado) {
-    return { ok: false, error: "Sesión de caja no autorizada." };
-  }
-
-  const limpia = consulta.trim();
-  if (!limpia) {
-    return { ok: false, error: "Ingresá un DNI, código de socio o token." };
-  }
-
-  const supabase = getSupabaseAdmin();
-
-  if (limpia.toLowerCase().startsWith("lm_")) {
-    const { data: porToken } = await supabase
-      .from("clientes")
-      .select(CAMPOS_CLIENTE_CAJA)
-      .eq("qr_token", limpia)
-      .maybeSingle();
-
-    if (porToken) return { ok: true, cliente: porToken };
-  }
-
-  const soloNumeros = normalizarDni(limpia);
-  if (!soloNumeros) {
-    return { ok: false, error: "No se encontró el socio." };
-  }
-
-  if (DNI_REGEX.test(soloNumeros)) {
-    const { data: porDni } = await supabase
-      .from("clientes")
-      .select(CAMPOS_CLIENTE_CAJA)
-      .eq("dni", soloNumeros)
-      .maybeSingle();
-
-    if (porDni) return { ok: true, cliente: porDni };
-  }
-
-  const codigoNum = Number(soloNumeros);
-  if (Number.isSafeInteger(codigoNum)) {
-    const { data: porCodigo } = await supabase
-      .from("clientes")
-      .select(CAMPOS_CLIENTE_CAJA)
-      .eq("codigo_socio", codigoNum)
-      .maybeSingle();
-
-    if (porCodigo) return { ok: true, cliente: porCodigo };
-  }
-
-  return { ok: false, error: "No se encontró ningún cliente con ese dato." };
-}
-
-export async function resolverPedidoQrCaja(
-  rawQr: string
-): Promise<{ ok: boolean; pedido?: PedidoQrResuelto; error?: string }> {
-  const autorizado = await verificarSesionAdmin();
-  if (!autorizado) {
-    return { ok: false, error: "Sesión de caja no autorizada." };
-  }
-
-  const payload = decodificarPedidoQr(rawQr);
-  if (!payload) {
-    return { ok: false, error: "El QR escaneado no es un pedido válido." };
-  }
-
-  const supabase = getSupabaseAdmin();
-
-  let cliente: ClienteResumen | null = null;
-  if (payload.codigoSocio) {
-    const codigoNum = Number(payload.codigoSocio);
-    if (Number.isSafeInteger(codigoNum)) {
-      const { data: socio } = await supabase
-        .from("clientes")
-        .select(CAMPOS_CLIENTE_CAJA)
-        .eq("codigo_socio", codigoNum)
-        .maybeSingle();
-      if (socio) cliente = socio;
+  const cantidades: Record<string, number> = {};
+  for (const par of rawItems.split(",")) {
+    const [id, cantStr] = par.split(":");
+    const cant = Math.max(0, parseInt(cantStr || "0", 10) || 0);
+    if (id && cant > 0) {
+      cantidades[id.trim()] = (cantidades[id.trim()] || 0) + cant;
     }
   }
 
-  const ids = payload.items.map((i) => i.productoId);
-  const { data: productosDb, error: prodError } = await supabase
+  const ids = Object.keys(cantidades);
+  if (ids.length === 0) {
+    return { ok: false, error: "El QR de pedido no tiene productos." };
+  }
+
+  const supabase = getSupabaseAdmin();
+
+  const { data: productosDb } = await supabase
     .from("productos")
     .select("id, nombre, precio")
     .in("id", ids);
 
-  if (prodError) {
-    return {
-      ok: false,
-      error: "No se pudieron verificar los productos del QR.",
-    };
-  }
-
-  const mapaPrecios = new Map(
-    (productosDb ?? []).map((p) => [
-      p.id,
-      { nombre: p.nombre, precio: Number(p.precio) },
-    ])
-  );
-
-  const cantidades: Record<string, number> = {};
-  const partesResumen: string[] = [];
   let totalCalculado = 0;
-  let itemsFaltantes = 0;
+  const resumenPartes: string[] = [];
 
-  for (const item of payload.items) {
-    const prod = mapaPrecios.get(item.productoId);
-    if (!prod) {
-      itemsFaltantes += 1;
-      continue;
+  for (const prod of productosDb ?? []) {
+    const cant = cantidades[prod.id] || 0;
+    if (cant > 0) {
+      totalCalculado += Number(prod.precio) * cant;
+      resumenPartes.push(`${cant}x ${prod.nombre}`);
     }
-    cantidades[item.productoId] =
-      (cantidades[item.productoId] || 0) + item.cantidad;
-    totalCalculado += prod.precio * item.cantidad;
-    partesResumen.push(`${item.cantidad}x ${prod.nombre}`);
   }
 
-  if (Object.keys(cantidades).length === 0) {
-    return {
-      ok: false,
-      error: "Ningún producto del QR coincide con el catálogo actual.",
-    };
+  let cliente: ClienteResumen | null = null;
+  if (tokenSocio) {
+    const { data: cli } = await supabase
+      .from("clientes")
+      .select(CAMPOS_CLIENTE_CAJA)
+      .eq("qr_token", tokenSocio)
+      .maybeSingle();
+    if (cli) {
+      cliente = mapearClienteCaja(cli);
+    }
   }
 
   return {
@@ -183,18 +145,17 @@ export async function resolverPedidoQrCaja(
       cliente,
       cantidades,
       totalCalculado,
-      resumenItems: partesResumen.join(", "),
-      itemsFaltantes,
+      resumenItems: resumenPartes.join(", "),
     },
   };
 }
 
 export async function registrarMovimientoCaja(input: {
   clienteId: string;
-  tipo: "compra" | "canje" | "ajuste";
+  tipo: "compra" | "canje";
   montoArs: number;
   puntos: number;
-  medioPago: "efectivo" | "banco_provincia" | "canje_100";
+  medioPago: string;
   nota?: string;
 }): Promise<{ ok: boolean; nuevoSaldo?: number; error?: string }> {
   const autorizado = await verificarSesionAdmin();
@@ -202,36 +163,45 @@ export async function registrarMovimientoCaja(input: {
     return { ok: false, error: "Sesión de caja no autorizada." };
   }
 
-  if (!Number.isInteger(input.puntos) || input.puntos === 0) {
-    return {
-      ok: false,
-      error: "La cantidad de puntos debe ser un entero distinto de cero.",
-    };
+  const supabase = getSupabaseAdmin();
+
+  const { data: cli, error: errCli } = await supabase
+    .from("clientes")
+    .select("id, puntos_actuales")
+    .eq("id", input.clienteId)
+    .single();
+
+  if (errCli || !cli) {
+    return { ok: false, error: "Socio no encontrado." };
   }
 
-  const notaFinal = [
-    `medio:${input.medioPago}`,
-    input.nota?.trim() || "",
-  ]
-    .filter(Boolean)
-    .join(" | ");
+  if (input.tipo === "canje" && cli.puntos_actuales < 100) {
+    return { ok: false, error: "El socio no tiene suficientes puntos." };
+  }
 
-  const supabase = getSupabaseAdmin();
-  const { data, error } = await supabase.rpc("registrar_movimiento_puntos", {
-    p_cliente_id: input.clienteId,
-    p_tipo: input.tipo,
-    p_monto_ars: Math.max(0, Number(input.montoArs) || 0),
-    p_puntos: input.puntos,
-    p_nota: notaFinal,
+  const nuevoSaldo = Math.max(0, cli.puntos_actuales + input.puntos);
+
+  const { error: errMov } = await supabase.from("movimientos_puntos").insert({
+    cliente_id: cli.id,
+    tipo: input.tipo,
+    monto_ars: input.montoArs,
+    puntos: input.puntos,
+    medio_pago: input.medioPago,
+    nota: input.nota || null,
   });
 
-  if (error) {
-    return {
-      ok: false,
-      error: error.message || "No se pudo registrar el movimiento.",
-    };
+  if (errMov) {
+    return { ok: false, error: "No se pudo registrar el movimiento." };
   }
 
-  const fila = Array.isArray(data) ? data[0] : data;
-  return { ok: true, nuevoSaldo: fila?.nuevo_saldo };
+  const { error: errUpd } = await supabase
+    .from("clientes")
+    .update({ puntos_actuales: nuevoSaldo })
+    .eq("id", cli.id);
+
+  if (errUpd) {
+    return { ok: false, error: "No se pudo actualizar el saldo." };
+  }
+
+  return { ok: true, nuevoSaldo };
 }
