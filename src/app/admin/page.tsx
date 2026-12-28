@@ -3,8 +3,8 @@
 import React, { useEffect, useState, useTransition } from "react";
 import Link from "next/link";
 import {
-  buscarClientePorDniOCodigo,
-  registrarOBuscarCliente,
+  buscarClientePorQrToken,
+  crearSocioDesdeAdmin,
 } from "@/app/actions/fidelidad";
 import { normalizarDni, type ClienteResumen } from "@/lib/fidelidad-utils";
 import {
@@ -13,13 +13,15 @@ import {
   verificarSesionAdmin,
 } from "@/app/actions/admin-auth";
 import {
+  buscarClienteAdminCaja,
   obtenerProductosCaja,
   registrarMovimientoCaja,
+  resolverPedidoQrCaja,
   type ProductoCaja,
 } from "@/app/actions/admin-caja";
 import EscanerQrCaja from "@/components/EscanerQrCaja";
 
-const PESOS_POR_PUNTO = 1000; // 1 punto cada $1.000 ARS (ajustable)
+const PESOS_POR_PUNTO = 1000;
 
 export default function AdminCajaPage() {
   const [autorizado, setAutorizado] = useState<boolean | null>(null);
@@ -39,7 +41,7 @@ export default function AdminCajaPage() {
   );
   const [nota, setNota] = useState("");
 
-  // Alta rápida en feria
+  // Alta rápida en feria (PIN inicial siempre 1111)
   const [altaDni, setAltaDni] = useState("");
   const [altaNombre, setAltaNombre] = useState("");
   const [altaApellido, setAltaApellido] = useState("");
@@ -86,13 +88,58 @@ export default function AdminCajaPage() {
     });
   };
 
-  const buscarSocio = (raw: string) => {
-    const limpio = raw.replace(/^LASMARIAS:/i, "").trim();
-    setBusqueda(limpio);
+  const procesarLecturaQr = (raw: string) => {
+    const limpio = raw.trim();
     setMensaje(null);
 
+    if (limpio.toUpperCase().startsWith("LMORD|")) {
+      startTransition(async () => {
+        const res = await resolverPedidoQrCaja(limpio);
+        if (!res.ok || !res.pedido) {
+          setMensaje({
+            tipo: "error",
+            texto: res.error || "No se pudo leer el QR de pedido.",
+          });
+          return;
+        }
+        setCliente(res.pedido.cliente);
+        setCantidades(res.pedido.cantidades);
+        setMontoManual(String(res.pedido.totalCalculado));
+        setNota(res.pedido.resumenItems);
+        setCamaraActiva(false);
+        setMensaje({
+          tipo: "ok",
+          texto: res.pedido.cliente
+            ? `Pedido cargado para ${
+                `${res.pedido.cliente.nombre} ${res.pedido.cliente.apellido}`.trim() ||
+                `Socio #${String(res.pedido.cliente.codigo_socio).padStart(6, "0")}`
+              }. Confirmá el cobro para acreditar.`
+            : "Pedido cargado. Buscá o seleccioná el socio por DNI para acreditar puntos.",
+        });
+      });
+      return;
+    }
+
+    if (limpio.toUpperCase().startsWith("LASMARIAS:")) {
+      const token = limpio.replace(/^LASMARIAS:/i, "").trim();
+      startTransition(async () => {
+        const res = await buscarClientePorQrToken(token);
+        if (!res.ok || !res.cliente) {
+          setCliente(null);
+          setMensaje({
+            tipo: "error",
+            texto: res.error || "No se encontró el socio del QR.",
+          });
+          return;
+        }
+        setCliente(res.cliente);
+        setCamaraActiva(false);
+      });
+      return;
+    }
+
     startTransition(async () => {
-      const res = await buscarClientePorDniOCodigo(limpio);
+      const res = await buscarClienteAdminCaja(limpio);
       if (!res.ok || !res.cliente) {
         setCliente(null);
         setMensaje({
@@ -126,7 +173,8 @@ export default function AdminCajaPage() {
   const totalCobrar =
     subtotalProductos > 0 ? subtotalProductos : Number(montoManual) || 0;
   const puntosCalculados =
-    Math.floor(totalCobrar / PESOS_POR_PUNTO) + (parseInt(puntosExtra, 10) || 0);
+    Math.floor(totalCobrar / PESOS_POR_PUNTO) +
+    (parseInt(puntosExtra, 10) || 0);
 
   const confirmarCompra = () => {
     if (!cliente) return;
@@ -151,7 +199,7 @@ export default function AdminCajaPage() {
         montoArs: totalCobrar,
         puntos: puntosCalculados,
         medioPago,
-        nota: [resumenItems, nota].filter(Boolean).join(" - "),
+        nota: [resumenItems || nota].filter(Boolean).join(" - "),
       });
       if (!res.ok) {
         setMensaje({
@@ -168,9 +216,12 @@ export default function AdminCajaPage() {
       setMontoManual("");
       setPuntosExtra("0");
       setNota("");
+      const nombreSocio =
+        `${cliente.nombre} ${cliente.apellido}`.trim() ||
+        `Socio #${String(cliente.codigo_socio).padStart(6, "0")}`;
       setMensaje({
         tipo: "ok",
-        texto: `Acreditados +${puntosCalculados}★ a ${cliente.nombre} ${cliente.apellido}. Nuevo saldo: ${res.nuevoSaldo}★.`,
+        texto: `Acreditados +${puntosCalculados}★ a ${nombreSocio}. Nuevo saldo: ${res.nuevoSaldo}★.`,
       });
     });
   };
@@ -209,7 +260,7 @@ export default function AdminCajaPage() {
     e.preventDefault();
     setMensaje(null);
     startTransition(async () => {
-      const res = await registrarOBuscarCliente({
+      const res = await crearSocioDesdeAdmin({
         dni: altaDni,
         nombre: altaNombre,
         apellido: altaApellido,
@@ -230,7 +281,7 @@ export default function AdminCajaPage() {
       setPestana("caja");
       setMensaje({
         tipo: "ok",
-        texto: `Socio #${String(res.cliente.codigo_socio).padStart(6, "0")} listo para acreditar.`,
+        texto: `Socio #${String(res.cliente.codigo_socio).padStart(6, "0")} creado con PIN inicial 1111.`,
       });
     });
   };
@@ -250,7 +301,9 @@ export default function AdminCajaPage() {
           onSubmit={handleLogin}
           className="w-full max-w-sm rounded-3xl border border-stone-200 bg-white p-6 shadow-sm"
         >
-          <h1 className="text-xl font-bold text-[#1b3317]">Caja Las María&apos;s</h1>
+          <h1 className="text-xl font-bold text-[#1b3317]">
+            Caja Las María&apos;s
+          </h1>
           <p className="mt-1 text-xs text-stone-500">
             Ingresá el PIN de caja para operar.
           </p>
@@ -338,10 +391,10 @@ export default function AdminCajaPage() {
 
         {mensaje && (
           <div
-            className={`rounded-2xl px-4 py-3 text-sm font-medium ${
+            className={`rounded-2xl border px-4 py-3 text-sm font-medium ${
               mensaje.tipo === "ok"
-                ? "bg-emerald-50 text-emerald-800 border border-emerald-200"
-                : "bg-red-50 text-red-700 border border-red-200"
+                ? "border-emerald-200 bg-emerald-50 text-emerald-800"
+                : "border-red-200 bg-red-50 text-red-700"
             }`}
           >
             {mensaje.texto}
@@ -356,6 +409,11 @@ export default function AdminCajaPage() {
             <h2 className="text-base font-bold text-[#1b3317]">
               Nuevo socio en feria / mostrador
             </h2>
+            <p className="text-xs text-stone-500">
+              Se crea con el DNI del cliente y PIN numérico inicial{" "}
+              <strong className="font-mono">1111</strong>. Nombre y apellido
+              son opcionales.
+            </p>
             <input
               type="text"
               inputMode="numeric"
@@ -369,18 +427,16 @@ export default function AdminCajaPage() {
             <div className="grid grid-cols-2 gap-2">
               <input
                 type="text"
-                required
                 value={altaNombre}
                 onChange={(e) => setAltaNombre(e.target.value)}
-                placeholder="Nombre"
+                placeholder="Nombre (opcional)"
                 className="w-full rounded-xl border border-stone-300 px-3 py-2 text-sm"
               />
               <input
                 type="text"
-                required
                 value={altaApellido}
                 onChange={(e) => setAltaApellido(e.target.value)}
-                placeholder="Apellido"
+                placeholder="Apellido (opcional)"
                 className="w-full rounded-xl border border-stone-300 px-3 py-2 text-sm"
               />
             </div>
@@ -401,11 +457,10 @@ export default function AdminCajaPage() {
           </form>
         ) : (
           <div className="grid gap-5 lg:grid-cols-2">
-            {/* Columna 1: Socio + QR + DNI */}
             <section className="space-y-4 rounded-2xl border border-stone-200 bg-white p-5 shadow-sm">
               <div className="flex items-center justify-between">
                 <h2 className="text-base font-bold text-[#1b3317]">
-                  1. Identificar socio
+                  1. Identificar socio o QR de pedido
                 </h2>
                 <button
                   type="button"
@@ -419,23 +474,22 @@ export default function AdminCajaPage() {
               {camaraActiva && (
                 <EscanerQrCaja
                   activo={camaraActiva}
-                  onDetectado={(texto) => buscarSocio(texto)}
+                  onDetectado={(texto) => procesarLecturaQr(texto)}
                 />
               )}
 
               <div className="flex gap-2">
                 <input
                   type="text"
-                  inputMode="numeric"
                   value={busqueda}
-                  onChange={(e) => setBusqueda(normalizarDni(e.target.value))}
-                  placeholder="DNI (sin puntos) o código de socio"
+                  onChange={(e) => setBusqueda(e.target.value)}
+                  placeholder="DNI o Numero de Socio"
                   className="flex-1 rounded-xl border border-stone-300 px-3 py-2 text-sm"
                 />
                 <button
                   type="button"
                   disabled={isPending}
-                  onClick={() => buscarSocio(busqueda)}
+                  onClick={() => procesarLecturaQr(busqueda)}
                   className="rounded-xl bg-stone-900 px-4 py-2 text-xs font-semibold text-white"
                 >
                   Buscar
@@ -447,7 +501,8 @@ export default function AdminCajaPage() {
                   <div className="flex items-start justify-between">
                     <div>
                       <p className="text-base font-bold text-[#1b3317]">
-                        {cliente.nombre} {cliente.apellido}
+                        {`${cliente.nombre} ${cliente.apellido}`.trim() ||
+                          "Socio Club Las María's"}
                       </p>
                       <p className="text-xs text-stone-600">
                         DNI {cliente.dni} · Socio #
@@ -473,7 +528,6 @@ export default function AdminCajaPage() {
               )}
             </section>
 
-            {/* Columna 2: Productos + Cobro */}
             <section className="space-y-4 rounded-2xl border border-stone-200 bg-white p-5 shadow-sm">
               <h2 className="text-base font-bold text-[#1b3317]">
                 2. Pedido y cobro

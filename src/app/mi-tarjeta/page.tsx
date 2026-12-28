@@ -4,12 +4,12 @@ import React, { useCallback, useEffect, useState, useTransition } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { RotateCw, X } from "lucide-react";
-import { buscarClientePorDniOCodigo } from "@/app/actions/fidelidad";
+import { buscarClientePorQrToken } from "@/app/actions/fidelidad";
 import type { ClienteResumen } from "@/lib/fidelidad-utils";
 import TarjetaSocioCard from "@/components/TarjetaSocioCard";
 import AvancePuntosBox from "@/components/AvancePuntosBox";
 
-const STORAGE_KEY = "las_marias_socio_codigo";
+const STORAGE_TOKEN_KEY = "las_marias_qr_token";
 
 export default function MiTarjetaPage() {
   const router = useRouter();
@@ -18,18 +18,18 @@ export default function MiTarjetaPage() {
   const [isRefreshing, startRefresh] = useTransition();
 
   const cargarSocio = useCallback(async () => {
-    const codigo = window.localStorage.getItem(STORAGE_KEY);
-    if (!codigo) {
+    const token = window.localStorage.getItem(STORAGE_TOKEN_KEY);
+    if (!token) {
       setCargando(false);
       router.replace("/club");
       return;
     }
 
-    const res = await buscarClientePorDniOCodigo(codigo);
+    const res = await buscarClientePorQrToken(token);
     if (res.ok && res.cliente) {
       setCliente(res.cliente);
     } else {
-      window.localStorage.removeItem(STORAGE_KEY);
+      window.localStorage.removeItem(STORAGE_TOKEN_KEY);
       router.replace("/club");
     }
     setCargando(false);
@@ -46,7 +46,7 @@ export default function MiTarjetaPage() {
   };
 
   const handleSalir = () => {
-    window.localStorage.removeItem(STORAGE_KEY);
+    window.localStorage.removeItem(STORAGE_TOKEN_KEY);
     router.push("/");
   };
 

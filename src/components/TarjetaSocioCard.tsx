@@ -10,7 +10,9 @@ interface TarjetaSocioCardProps {
 
 export default function TarjetaSocioCard({ cliente }: TarjetaSocioCardProps) {
   const codigoFormateado = String(cliente.codigo_socio).padStart(6, "0");
-  const qrPayload = `LASMARIAS:${codigoFormateado}`;
+  const qrPayload = `LASMARIAS:${cliente.qr_token}`;
+  const nombreCompleto =
+    `${cliente.nombre} ${cliente.apellido}`.trim() || "Socio Club Las María's";
 
   return (
     <div className="space-y-4">
@@ -21,12 +23,7 @@ export default function TarjetaSocioCard({ cliente }: TarjetaSocioCardProps) {
           className="aspect-[1.6/1] w-full object-cover"
         />
         <div className="flex items-center justify-between gap-3 border-t border-[#2f4b26]/15 bg-[#1b3317] px-4 py-3 text-[#f9f6ee]">
-          <div className="min-w-0">
-            <p className="truncate text-sm font-semibold">
-              {cliente.nombre} {cliente.apellido}
-            </p>
-            <p className="text-xs text-[#f9f6ee]/75">DNI {cliente.dni}</p>
-          </div>
+          <p className="truncate text-sm font-semibold">{nombreCompleto}</p>
           <div className="shrink-0 rounded-lg bg-[#f9f6ee]/15 px-3 py-1 text-right">
             <p className="text-[10px] uppercase tracking-wider text-[#f3b63f]">
               Socio
@@ -46,10 +43,10 @@ export default function TarjetaSocioCard({ cliente }: TarjetaSocioCardProps) {
           />
         </div>
         <p className="mt-3 font-mono text-sm tracking-[0.22em] text-stone-700">
-          {codigoFormateado}
+          #{codigoFormateado}
         </p>
         <p className="mt-1 text-xs text-stone-500">
-          Mostrá este QR en caja o indicá tu DNI
+          Mostrá este QR en caja para identificarte
         </p>
       </div>
     </div>
