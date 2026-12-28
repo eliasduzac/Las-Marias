@@ -5,6 +5,7 @@ import Link from "next/link";
 import { createClient } from "@supabase/supabase-js";
 import { QRCodeSVG } from "qrcode.react";
 import { codificarPedidoQr } from "@/lib/pedido-qr";
+import { construirLinkPedidoAdmin } from "@/lib/pedido-link";
 
 interface Producto {
   id: string;
@@ -16,16 +17,20 @@ interface Producto {
 }
 
 const STORAGE_KEY = "las_marias_socio_codigo";
+const STORAGE_TOKEN_KEY = "las_marias_qr_token";
 
 export default function MenuPage() {
   const [productos, setProductos] = useState<Producto[]>([]);
   const [cargando, setCargando] = useState(true);
   const [codigoSocio, setCodigoSocio] = useState<string | null>(null);
+  const [qrToken, setQrToken] = useState<string | null>(null);
   const [carrito, setCarrito] = useState<Record<string, number>>({});
   const [mostrarQrPedido, setMostrarQrPedido] = useState(false);
+  const [copiadoLink, setCopiadoLink] = useState(false);
 
   useEffect(() => {
     setCodigoSocio(window.localStorage.getItem(STORAGE_KEY));
+    setQrToken(window.localStorage.getItem(STORAGE_TOKEN_KEY));
 
     const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
     const anonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
@@ -74,9 +79,43 @@ export default function MenuPage() {
     [productos, carrito]
   );
 
+  const resumenItems = useMemo(
+    () =>
+      productos
+        .filter((p) => (carrito[p.id] || 0) > 0)
+        .map((p) => `${carrito[p.id]}x ${p.nombre}`)
+        .join(", "),
+    [productos, carrito]
+  );
+
   const qrPayload = useMemo(
     () => codificarPedidoQr({ codigoSocio, cantidades: carrito }),
     [codigoSocio, carrito]
+  );
+
+  const linkPedidoCaja = useMemo(
+    () =>
+      construirLinkPedidoAdmin({
+        cantidades: carrito,
+        qrToken: qrToken || codigoSocio,
+      }),
+    [carrito, qrToken, codigoSocio]
+  );
+
+  const handleCopiarLink = async () => {
+    try {
+      await navigator.clipboard.writeText(linkPedidoCaja);
+      setCopiadoLink(true);
+      window.setTimeout(() => setCopiadoLink(false), 2500);
+    } catch {
+      setCopiadoLink(false);
+    }
+  };
+
+  const mensajeWhatsApp = encodeURIComponent(
+    `Hola! Te paso el link de mi pedido para caja${
+      resumenItems ? ` (${resumenItems})` : ""
+    } - Total estimado $${totalArs.toLocaleString("es-AR")}:\n${linkPedidoCaja}`
   );
 
   return (
@@ -190,7 +229,10 @@ export default function MenuPage() {
             </div>
             <button
               type="button"
-              onClick={() => setMostrarQrPedido(true)}
+              onClick={() => {
+                setCopiadoLink(false);
+                setMostrarQrPedido(true);
+              }}
               className="rounded-xl bg-[#e35d20] px-5 py-3 text-sm font-semibold text-white shadow-sm hover:bg-[#c84f18]"
             >
               Generar QR de pedido
@@ -206,11 +248,12 @@ export default function MenuPage() {
               QR de tu pedido
             </h2>
             <p className="mt-1 text-xs text-stone-500">
-              Mostrá este QR en caja para cargar tu pedido y sumar puntos.
+              Mostrá este QR en caja o compartí el link para cargar tu pedido y
+              sumar puntos.
             </p>
 
-            <div className="mt-5 flex justify-center rounded-2xl border border-stone-200 bg-white p-4">
-              <QRCodeSVG value={qrPayload} size={200} level="M" />
+            <div className="mt-4 flex justify-center rounded-2xl border border-stone-200 bg-white p-4">
+              <QRCodeSVG value={qrPayload} size={190} level="M" />
             </div>
 
             <p className="mt-3 text-sm font-bold text-stone-900">
@@ -222,7 +265,26 @@ export default function MenuPage() {
                 : "Sin socio vinculado (podés indicar tu DNI en caja)"}
             </p>
 
-            <div className="mt-5 flex gap-2">
+            <div className="mt-4 flex flex-col gap-2">
+              <button
+                type="button"
+                onClick={handleCopiarLink}
+                className="w-full rounded-xl border border-[#1b3317]/25 bg-[#f9f6ee] py-2.5 text-xs font-semibold text-[#1b3317] transition hover:bg-stone-100"
+              >
+                {copiadoLink ? "¡Link copiado!" : "Copiar link para caja"}
+              </button>
+
+              <a
+                href={`https://wa.me/?text=${mensajeWhatsApp}`}
+                target="_blank"
+                rel="noreferrer"
+                className="w-full rounded-xl bg-[#254420] py-2.5 text-center text-xs font-semibold text-[#f9f6ee] transition hover:bg-[#1b3317]"
+              >
+                Compartir link por WhatsApp
+              </a>
+            </div>
+
+            <div className="mt-4 flex gap-2">
               <button
                 type="button"
                 onClick={() => setCarrito({})}

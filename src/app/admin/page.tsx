@@ -1,7 +1,8 @@
 "use client";
 
-import React, { useEffect, useState, useTransition } from "react";
+import React, { Suspense, useEffect, useRef, useState, useTransition } from "react";
 import Link from "next/link";
+import { useRouter, useSearchParams } from "next/navigation";
 import {
   buscarClientePorQrToken,
   crearSocioDesdeAdmin,
@@ -26,7 +27,13 @@ import GestionProductosAdmin from "@/components/GestionProductosAdmin";
 
 const PESOS_POR_PUNTO = 1000;
 
-export default function AdminCajaPage() {
+function AdminCajaContenido() {
+  const router = useRouter();
+  const searchParams = useSearchParams();
+  const pedidoUrl =
+    searchParams.get("pedido") ?? searchParams.get("qr") ?? "";
+  const pedidoProcesadoRef = useRef<string | null>(null);
+
   const [autorizado, setAutorizado] = useState<boolean | null>(null);
   const [pin, setPin] = useState("");
   const [pestana, setPestana] = useState<"caja" | "alta" | "productos">("caja");
@@ -56,6 +63,76 @@ export default function AdminCajaPage() {
   } | null>(null);
   const [isPending, startTransition] = useTransition();
 
+  const aplicarLecturaQr = async (raw: string, limpiarQueryUrl = false) => {
+    const limpio = raw.trim();
+    if (!limpio) return;
+    setMensaje(null);
+
+    if (limpio.toUpperCase().startsWith("LMORD|")) {
+      const res = await resolverPedidoQrCaja(limpio);
+      if (!res.ok || !res.pedido) {
+        setMensaje({
+          tipo: "error",
+          texto: res.error || "No se pudo leer el QR de pedido.",
+        });
+        return;
+      }
+      setCliente(res.pedido.cliente);
+      setCantidades(res.pedido.cantidades);
+      setMontoManual(String(res.pedido.totalCalculado));
+      setNota(res.pedido.resumenItems);
+      setCamaraActiva(false);
+      setPestana("caja");
+      setMensaje({
+        tipo: "ok",
+        texto: res.pedido.cliente
+          ? `Pedido cargado para ${
+              `${res.pedido.cliente.nombre} ${res.pedido.cliente.apellido}`.trim() ||
+              `Socio #${String(res.pedido.cliente.codigo_socio).padStart(6, "0")}`
+            }. Confirmá el cobro para acreditar.`
+          : "Pedido cargado. Buscá o seleccioná el socio por DNI para acreditar puntos.",
+      });
+      if (limpiarQueryUrl) {
+        router.replace("/admin");
+      }
+      return;
+    }
+
+    if (limpio.toUpperCase().startsWith("LASMARIAS:")) {
+      const token = limpio.replace(/^LASMARIAS:/i, "").trim();
+      const res = await buscarClientePorQrToken(token);
+      if (!res.ok || !res.cliente) {
+        setCliente(null);
+        setMensaje({
+          tipo: "error",
+          texto: res.error || "No se encontró el socio del QR.",
+        });
+        return;
+      }
+      setCliente(res.cliente);
+      setCamaraActiva(false);
+      if (limpiarQueryUrl) {
+        router.replace("/admin");
+      }
+      return;
+    }
+
+    const res = await buscarClienteAdminCaja(limpio);
+    if (!res.ok || !res.cliente) {
+      setCliente(null);
+      setMensaje({
+        tipo: "error",
+        texto: res.error || "No se encontró el socio.",
+      });
+      return;
+    }
+    setCliente(res.cliente);
+    setCamaraActiva(false);
+    if (limpiarQueryUrl) {
+      router.replace("/admin");
+    }
+  };
+
   useEffect(() => {
     verificarSesionAdmin().then(async (ok) => {
       setAutorizado(ok);
@@ -65,6 +142,17 @@ export default function AdminCajaPage() {
       }
     });
   }, []);
+
+  useEffect(() => {
+    if (!autorizado || !pedidoUrl) return;
+    if (pedidoProcesadoRef.current === pedidoUrl) return;
+    pedidoProcesadoRef.current = pedidoUrl;
+
+    startTransition(async () => {
+      await aplicarLecturaQr(pedidoUrl, true);
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [autorizado, pedidoUrl]);
 
   const handleLogin = (e: React.FormEvent) => {
     e.preventDefault();
@@ -84,6 +172,7 @@ export default function AdminCajaPage() {
 
   const handleLogout = () => {
     setCamaraActiva(false);
+    pedidoProcesadoRef.current = null;
     startTransition(async () => {
       await logoutAdmin();
       setAutorizado(false);
@@ -92,67 +181,8 @@ export default function AdminCajaPage() {
   };
 
   const procesarLecturaQr = (raw: string) => {
-    const limpio = raw.trim();
-    setMensaje(null);
-
-    if (limpio.toUpperCase().startsWith("LMORD|")) {
-      startTransition(async () => {
-        const res = await resolverPedidoQrCaja(limpio);
-        if (!res.ok || !res.pedido) {
-          setMensaje({
-            tipo: "error",
-            texto: res.error || "No se pudo leer el QR de pedido.",
-          });
-          return;
-        }
-        setCliente(res.pedido.cliente);
-        setCantidades(res.pedido.cantidades);
-        setMontoManual(String(res.pedido.totalCalculado));
-        setNota(res.pedido.resumenItems);
-        setCamaraActiva(false);
-        setMensaje({
-          tipo: "ok",
-          texto: res.pedido.cliente
-            ? `Pedido cargado para ${
-                `${res.pedido.cliente.nombre} ${res.pedido.cliente.apellido}`.trim() ||
-                `Socio #${String(res.pedido.cliente.codigo_socio).padStart(6, "0")}`
-              }. Confirmá el cobro para acreditar.`
-            : "Pedido cargado. Buscá o seleccioná el socio por DNI para acreditar puntos.",
-        });
-      });
-      return;
-    }
-
-    if (limpio.toUpperCase().startsWith("LASMARIAS:")) {
-      const token = limpio.replace(/^LASMARIAS:/i, "").trim();
-      startTransition(async () => {
-        const res = await buscarClientePorQrToken(token);
-        if (!res.ok || !res.cliente) {
-          setCliente(null);
-          setMensaje({
-            tipo: "error",
-            texto: res.error || "No se encontró el socio del QR.",
-          });
-          return;
-        }
-        setCliente(res.cliente);
-        setCamaraActiva(false);
-      });
-      return;
-    }
-
     startTransition(async () => {
-      const res = await buscarClienteAdminCaja(limpio);
-      if (!res.ok || !res.cliente) {
-        setCliente(null);
-        setMensaje({
-          tipo: "error",
-          texto: res.error || "No se encontró el socio.",
-        });
-        return;
-      }
-      setCliente(res.cliente);
-      setCamaraActiva(false);
+      await aplicarLecturaQr(raw, false);
     });
   };
 
@@ -310,7 +340,9 @@ export default function AdminCajaPage() {
             Caja Las María&apos;s
           </h1>
           <p className="mt-1 text-xs text-stone-500">
-            Ingresá el PIN de caja para operar.
+            {pedidoUrl
+              ? "Ingresá el PIN de caja para abrir y cargar el pedido del link."
+              : "Ingresá el PIN de caja para operar."}
           </p>
           <input
             type="password"
@@ -677,5 +709,19 @@ export default function AdminCajaPage() {
         )}
       </div>
     </main>
+  );
+}
+
+export default function AdminCajaPage() {
+  return (
+    <Suspense
+      fallback={
+        <main className="flex min-h-screen items-center justify-center bg-[#f9f6ee] text-sm text-stone-600">
+          Cargando caja...
+        </main>
+      }
+    >
+      <AdminCajaContenido />
+    </Suspense>
   );
 }
