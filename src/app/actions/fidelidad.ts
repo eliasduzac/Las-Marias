@@ -34,7 +34,7 @@ function verificarPin(pin: string, almacenado: string | null): boolean {
 }
 
 const CAMPOS_CLIENTE =
-  "id, codigo_socio, qr_token, dni, nombre, apellido, email, puntos_actuales, modelo_tarjeta, pin_hash";
+  "id, codigo_socio, qr_token, dni, nombre, apellido, email, puntos_actuales, puntos_historico, modelo_tarjeta, pin_hash";
 
 function mapearCliente(row: {
   id: string;
@@ -45,10 +45,17 @@ function mapearCliente(row: {
   apellido: string | null;
   email: string | null;
   puntos_actuales: number;
+  puntos_historico?: number | null;
   modelo_tarjeta?: number | null;
   pin_hash?: string | null;
 }): ClienteResumen {
   const usaPinInicial = verificarPin(PIN_INICIAL_ADMIN, row.pin_hash ?? null);
+  const puntosActuales = Math.max(0, Number(row.puntos_actuales) || 0);
+  const puntosHistorico = Math.max(
+    puntosActuales,
+    Number(row.puntos_historico ?? puntosActuales) || 0
+  );
+
   return {
     id: row.id,
     codigo_socio: row.codigo_socio,
@@ -57,7 +64,8 @@ function mapearCliente(row: {
     nombre: row.nombre ?? "",
     apellido: row.apellido ?? "",
     email: row.email,
-    puntos_actuales: row.puntos_actuales,
+    puntos_actuales: puntosActuales,
+    puntos_historico: puntosHistorico,
     modelo_tarjeta: normalizarModeloTarjeta(row.modelo_tarjeta),
     tiene_pin: Boolean(row.pin_hash),
     requiere_cambio_pin: usaPinInicial || !row.email,
@@ -131,6 +139,7 @@ export async function registrarOBuscarCliente(input: {
       qr_token: qrToken,
       pin_hash: pinHash,
       modelo_tarjeta: modeloInicial,
+      puntos_historico: 0,
     })
     .select(CAMPOS_CLIENTE)
     .single();
@@ -177,10 +186,7 @@ export async function crearSocioDesdeAdmin(input: {
     .maybeSingle();
 
   if (existente) {
-    return {
-      ok: true,
-      cliente: mapearCliente(existente),
-    };
+    return { ok: true, cliente: mapearCliente(existente) };
   }
 
   const qrToken = `lm_${crypto.randomBytes(16).toString("hex")}`;
@@ -197,15 +203,13 @@ export async function crearSocioDesdeAdmin(input: {
       qr_token: qrToken,
       pin_hash: pinHash,
       modelo_tarjeta: modeloInicial,
+      puntos_historico: 0,
     })
     .select(CAMPOS_CLIENTE)
     .single();
 
   if (error || !data) {
-    return {
-      ok: false,
-      error: "No se pudo crear el socio desde caja.",
-    };
+    return { ok: false, error: "No se pudo crear el socio desde caja." };
   }
 
   return { ok: true, cliente: mapearCliente(data) };
@@ -253,10 +257,7 @@ export async function actualizarEmailYPinSocio(input: {
   const nuevoHash = hashearPin(nuevoPin);
   const { data: actualizado, error } = await supabase
     .from("clientes")
-    .update({
-      email,
-      pin_hash: nuevoHash,
-    })
+    .update({ email, pin_hash: nuevoHash })
     .eq("id", data.id)
     .select(CAMPOS_CLIENTE)
     .single();

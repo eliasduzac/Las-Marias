@@ -9,7 +9,7 @@ import {
 } from "@/lib/fidelidad-utils";
 
 const CAMPOS_CLIENTE_CAJA =
-  "id, codigo_socio, qr_token, dni, nombre, apellido, email, puntos_actuales, modelo_tarjeta";
+  "id, codigo_socio, qr_token, dni, nombre, apellido, email, puntos_actuales, puntos_historico, modelo_tarjeta";
 
 function mapearClienteCaja(row: {
   id: string;
@@ -20,8 +20,15 @@ function mapearClienteCaja(row: {
   apellido: string | null;
   email: string | null;
   puntos_actuales: number;
+  puntos_historico?: number | null;
   modelo_tarjeta?: number | null;
 }): ClienteResumen {
+  const puntosActuales = Math.max(0, Number(row.puntos_actuales) || 0);
+  const puntosHistorico = Math.max(
+    puntosActuales,
+    Number(row.puntos_historico ?? puntosActuales) || 0
+  );
+
   return {
     id: row.id,
     codigo_socio: row.codigo_socio,
@@ -30,7 +37,8 @@ function mapearClienteCaja(row: {
     nombre: row.nombre ?? "",
     apellido: row.apellido ?? "",
     email: row.email,
-    puntos_actuales: row.puntos_actuales,
+    puntos_actuales: puntosActuales,
+    puntos_historico: puntosHistorico,
     modelo_tarjeta: normalizarModeloTarjeta(row.modelo_tarjeta),
   };
 }
@@ -86,7 +94,6 @@ export async function resolverPedidoQrCaja(payload: string): Promise<{
     return { ok: false, error: "Sesión de caja no autorizada." };
   }
 
-  // Formato esperado: LMORD|<qr_token opcional>|<id:cant,id:cant>
   const partes = payload.trim().split("|");
   if (partes.length < 2 || partes[0].toUpperCase() !== "LMORD") {
     return { ok: false, error: "QR de pedido inválido." };
@@ -157,7 +164,12 @@ export async function registrarMovimientoCaja(input: {
   puntos: number;
   medioPago: string;
   nota?: string;
-}): Promise<{ ok: boolean; nuevoSaldo?: number; error?: string }> {
+}): Promise<{
+  ok: boolean;
+  nuevoSaldo?: number;
+  nuevoHistorico?: number;
+  error?: string;
+}> {
   const autorizado = await verificarSesionAdmin();
   if (!autorizado) {
     return { ok: false, error: "Sesión de caja no autorizada." };
@@ -167,7 +179,7 @@ export async function registrarMovimientoCaja(input: {
 
   const { data: cli, error: errCli } = await supabase
     .from("clientes")
-    .select("id, puntos_actuales")
+    .select("id, puntos_actuales, puntos_historico")
     .eq("id", input.clienteId)
     .single();
 
@@ -175,11 +187,20 @@ export async function registrarMovimientoCaja(input: {
     return { ok: false, error: "Socio no encontrado." };
   }
 
-  if (input.tipo === "canje" && cli.puntos_actuales < 100) {
+  const saldoActual = Math.max(0, Number(cli.puntos_actuales) || 0);
+  const historicoActual = Math.max(
+    saldoActual,
+    Number(cli.puntos_historico ?? saldoActual) || 0
+  );
+
+  if (input.tipo === "canje" && saldoActual < 100) {
     return { ok: false, error: "El socio no tiene suficientes puntos." };
   }
 
-  const nuevoSaldo = Math.max(0, cli.puntos_actuales + input.puntos);
+  const nuevoSaldo = Math.max(0, saldoActual + input.puntos);
+  const incrementoHistorico =
+    input.tipo === "compra" && input.puntos > 0 ? input.puntos : 0;
+  const nuevoHistorico = historicoActual + incrementoHistorico;
 
   const { error: errMov } = await supabase.from("movimientos_puntos").insert({
     cliente_id: cli.id,
@@ -196,12 +217,15 @@ export async function registrarMovimientoCaja(input: {
 
   const { error: errUpd } = await supabase
     .from("clientes")
-    .update({ puntos_actuales: nuevoSaldo })
+    .update({
+      puntos_actuales: nuevoSaldo,
+      puntos_historico: nuevoHistorico,
+    })
     .eq("id", cli.id);
 
   if (errUpd) {
     return { ok: false, error: "No se pudo actualizar el saldo." };
   }
 
-  return { ok: true, nuevoSaldo };
+  return { ok: true, nuevoSaldo, nuevoHistorico };
 }
