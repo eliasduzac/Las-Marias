@@ -14,25 +14,28 @@ import {
 } from "@/app/actions/admin-auth";
 import {
   buscarClienteAdminCaja,
-  obtenerProductosCaja,
   registrarMovimientoCaja,
   resolverPedidoQrCaja,
-  type ProductoCaja,
 } from "@/app/actions/admin-caja";
+import {
+  listarProductosAdmin,
+  type ProductoAdmin,
+} from "@/app/actions/admin-productos";
 import EscanerQrCaja from "@/components/EscanerQrCaja";
+import GestionProductosAdmin from "@/components/GestionProductosAdmin";
 
 const PESOS_POR_PUNTO = 1000;
 
 export default function AdminCajaPage() {
   const [autorizado, setAutorizado] = useState<boolean | null>(null);
   const [pin, setPin] = useState("");
-  const [pestana, setPestana] = useState<"caja" | "alta">("caja");
+  const [pestana, setPestana] = useState<"caja" | "alta" | "productos">("caja");
   const [camaraActiva, setCamaraActiva] = useState(false);
 
   const [busqueda, setBusqueda] = useState("");
   const [cliente, setCliente] = useState<ClienteResumen | null>(null);
 
-  const [productos, setProductos] = useState<ProductoCaja[]>([]);
+  const [productos, setProductos] = useState<ProductoAdmin[]>([]);
   const [cantidades, setCantidades] = useState<Record<string, number>>({});
   const [montoManual, setMontoManual] = useState("");
   const [puntosExtra, setPuntosExtra] = useState("0");
@@ -57,7 +60,7 @@ export default function AdminCajaPage() {
     verificarSesionAdmin().then(async (ok) => {
       setAutorizado(ok);
       if (ok) {
-        const res = await obtenerProductosCaja();
+        const res = await listarProductosAdmin();
         if (res.ok && res.productos) setProductos(res.productos);
       }
     });
@@ -74,7 +77,7 @@ export default function AdminCajaPage() {
       }
       setAutorizado(true);
       setPin("");
-      const prodRes = await obtenerProductosCaja();
+      const prodRes = await listarProductosAdmin();
       if (prodRes.ok && prodRes.productos) setProductos(prodRes.productos);
     });
   };
@@ -165,6 +168,8 @@ export default function AdminCajaPage() {
       return { ...prev, [id]: siguiente };
     });
   };
+
+  const productosDisponibles = productos.filter((p) => p.disponible);
 
   const subtotalProductos = productos.reduce(
     (acc, prod) => acc + Number(prod.precio) * (cantidades[prod.id] || 0),
@@ -361,7 +366,7 @@ export default function AdminCajaPage() {
           </div>
         </header>
 
-        <div className="flex gap-2">
+        <div className="flex flex-wrap gap-2">
           <button
             type="button"
             onClick={() => setPestana("caja")}
@@ -386,6 +391,20 @@ export default function AdminCajaPage() {
             }`}
           >
             Alta rápida de socio
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setCamaraActiva(false);
+              setPestana("productos");
+            }}
+            className={`rounded-xl px-4 py-2 text-xs font-semibold ${
+              pestana === "productos"
+                ? "bg-[#1b3317] text-white"
+                : "bg-white text-stone-700"
+            }`}
+          >
+            Productos
           </button>
         </div>
 
@@ -455,6 +474,12 @@ export default function AdminCajaPage() {
               Crear y seleccionar socio
             </button>
           </form>
+        ) : pestana === "productos" ? (
+          <GestionProductosAdmin
+            productos={productos}
+            onCambio={setProductos}
+            onMensaje={(msg) => setMensaje(msg)}
+          />
         ) : (
           <div className="grid gap-5 lg:grid-cols-2">
             <section className="space-y-4 rounded-2xl border border-stone-200 bg-white p-5 shadow-sm">
@@ -534,7 +559,7 @@ export default function AdminCajaPage() {
               </h2>
 
               <div className="max-h-56 space-y-2 overflow-y-auto pr-1">
-                {productos.map((prod) => {
+                {productosDisponibles.map((prod) => {
                   const cant = cantidades[prod.id] || 0;
                   return (
                     <div
