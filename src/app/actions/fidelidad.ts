@@ -6,9 +6,12 @@ import { verificarSesionAdmin } from "@/app/actions/admin-auth";
 import {
   DNI_REGEX,
   PIN_REGEX,
+  modeloTarjetaAleatorio,
   normalizarDni,
+  normalizarModeloTarjeta,
   normalizarPin,
   type ClienteResumen,
+  type ModeloTarjetaId,
 } from "@/lib/fidelidad-utils";
 
 const PIN_INICIAL_ADMIN = "1111";
@@ -31,7 +34,7 @@ function verificarPin(pin: string, almacenado: string | null): boolean {
 }
 
 const CAMPOS_CLIENTE =
-  "id, codigo_socio, qr_token, dni, nombre, apellido, email, puntos_actuales, pin_hash";
+  "id, codigo_socio, qr_token, dni, nombre, apellido, email, puntos_actuales, modelo_tarjeta, pin_hash";
 
 function mapearCliente(row: {
   id: string;
@@ -42,6 +45,7 @@ function mapearCliente(row: {
   apellido: string | null;
   email: string | null;
   puntos_actuales: number;
+  modelo_tarjeta?: number | null;
   pin_hash?: string | null;
 }): ClienteResumen {
   const usaPinInicial = verificarPin(PIN_INICIAL_ADMIN, row.pin_hash ?? null);
@@ -54,6 +58,7 @@ function mapearCliente(row: {
     apellido: row.apellido ?? "",
     email: row.email,
     puntos_actuales: row.puntos_actuales,
+    modelo_tarjeta: normalizarModeloTarjeta(row.modelo_tarjeta),
     tiene_pin: Boolean(row.pin_hash),
     requiere_cambio_pin: usaPinInicial || !row.email,
   };
@@ -114,6 +119,7 @@ export async function registrarOBuscarCliente(input: {
 
   const qrToken = `lm_${crypto.randomBytes(16).toString("hex")}`;
   const pinHash = hashearPin(pin);
+  const modeloInicial = modeloTarjetaAleatorio();
 
   const { data, error } = await supabase
     .from("clientes")
@@ -124,6 +130,7 @@ export async function registrarOBuscarCliente(input: {
       email,
       qr_token: qrToken,
       pin_hash: pinHash,
+      modelo_tarjeta: modeloInicial,
     })
     .select(CAMPOS_CLIENTE)
     .single();
@@ -178,6 +185,7 @@ export async function crearSocioDesdeAdmin(input: {
 
   const qrToken = `lm_${crypto.randomBytes(16).toString("hex")}`;
   const pinHash = hashearPin(PIN_INICIAL_ADMIN);
+  const modeloInicial = modeloTarjetaAleatorio();
 
   const { data, error } = await supabase
     .from("clientes")
@@ -188,6 +196,7 @@ export async function crearSocioDesdeAdmin(input: {
       email,
       qr_token: qrToken,
       pin_hash: pinHash,
+      modelo_tarjeta: modeloInicial,
     })
     .select(CAMPOS_CLIENTE)
     .single();
@@ -320,4 +329,44 @@ export async function buscarClientePorQrToken(
   }
 
   return { ok: true, cliente: mapearCliente(data) };
+}
+
+export async function actualizarModeloTarjetaSocio(input: {
+  qrToken: string;
+  modelo?: ModeloTarjetaId;
+}): Promise<{ ok: boolean; cliente?: ClienteResumen; error?: string }> {
+  const limpio = input.qrToken.replace(/^LASMARIAS:/i, "").trim();
+  if (!limpio) {
+    return { ok: false, error: "Sesión de socio inválida." };
+  }
+
+  const supabase = getSupabaseAdmin();
+  const { data: actual } = await supabase
+    .from("clientes")
+    .select(CAMPOS_CLIENTE)
+    .eq("qr_token", limpio)
+    .maybeSingle();
+
+  if (!actual) {
+    return { ok: false, error: "No se encontró el socio." };
+  }
+
+  const modeloActual = normalizarModeloTarjeta(actual.modelo_tarjeta);
+  const siguienteModelo: ModeloTarjetaId =
+    input.modelo && input.modelo !== modeloActual
+      ? normalizarModeloTarjeta(input.modelo)
+      : (((modeloActual % 5) + 1) as ModeloTarjetaId);
+
+  const { data: actualizado, error } = await supabase
+    .from("clientes")
+    .update({ modelo_tarjeta: siguienteModelo })
+    .eq("id", actual.id)
+    .select(CAMPOS_CLIENTE)
+    .single();
+
+  if (error || !actualizado) {
+    return { ok: false, error: "No se pudo cambiar el diseño de la tarjeta." };
+  }
+
+  return { ok: true, cliente: mapearCliente(actualizado) };
 }

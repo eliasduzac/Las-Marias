@@ -1,124 +1,146 @@
 "use client";
 
-import React, { useCallback, useEffect, useState, useTransition } from "react";
+import React, { useEffect, useState, useTransition } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { RotateCw, X } from "lucide-react";
-import { buscarClientePorQrToken } from "@/app/actions/fidelidad";
+import {
+  actualizarModeloTarjetaSocio,
+  buscarClientePorQrToken,
+} from "@/app/actions/fidelidad";
 import type { ClienteResumen } from "@/lib/fidelidad-utils";
 import TarjetaSocioCard from "@/components/TarjetaSocioCard";
-import AvancePuntosBox from "@/components/AvancePuntosBox";
 
 const STORAGE_TOKEN_KEY = "las_marias_qr_token";
+const META_PUNTOS = 100;
 
 export default function MiTarjetaPage() {
   const router = useRouter();
   const [cliente, setCliente] = useState<ClienteResumen | null>(null);
   const [cargando, setCargando] = useState(true);
-  const [isRefreshing, startRefresh] = useTransition();
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [isPending, startTransition] = useTransition();
 
-  const cargarSocio = useCallback(async () => {
+  const cargarTarjeta = async () => {
     const token = window.localStorage.getItem(STORAGE_TOKEN_KEY);
     if (!token) {
-      setCargando(false);
       router.replace("/club");
       return;
     }
 
+    setCargando(true);
+    setErrorMsg(null);
     const res = await buscarClientePorQrToken(token);
-    if (res.ok && res.cliente) {
-      setCliente(res.cliente);
-    } else {
+    if (!res.ok || !res.cliente) {
       window.localStorage.removeItem(STORAGE_TOKEN_KEY);
       router.replace("/club");
+      return;
     }
+    setCliente(res.cliente);
     setCargando(false);
-  }, [router]);
+  };
 
   useEffect(() => {
-    cargarSocio();
-  }, [cargarSocio]);
+    cargarTarjeta();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
-  const handleRefresh = () => {
-    startRefresh(async () => {
-      await cargarSocio();
+  const handleCambiarModelo = () => {
+    if (!cliente) return;
+    setErrorMsg(null);
+    startTransition(async () => {
+      const res = await actualizarModeloTarjetaSocio({
+        qrToken: cliente.qr_token,
+      });
+      if (!res.ok || !res.cliente) {
+        setErrorMsg(res.error || "No se pudo cambiar el diseño.");
+        return;
+      }
+      setCliente(res.cliente);
     });
   };
 
-  const handleSalir = () => {
-    window.localStorage.removeItem(STORAGE_TOKEN_KEY);
-    router.push("/");
-  };
-
-  if (cargando || !cliente) {
+  if (cargando) {
     return (
       <main className="flex min-h-screen items-center justify-center bg-[#f9f6ee] text-sm text-stone-600">
-        Cargando tu Tarjeta Las María&apos;s...
+        Cargando tu tarjeta...
       </main>
     );
   }
 
+  if (!cliente) return null;
+
+  const progreso = Math.min(
+    100,
+    Math.round((cliente.puntos_actuales / META_PUNTOS) * 100)
+  );
+  const faltan = Math.max(0, META_PUNTOS - cliente.puntos_actuales);
+
   return (
-    <main className="min-h-screen bg-[#f4f2ec] pb-12 text-stone-900">
-      <header className="sticky top-0 z-10 flex items-center justify-between border-b border-stone-200 bg-white px-4 py-3.5">
-        <button
-          type="button"
-          onClick={handleSalir}
-          aria-label="Salir de la cuenta"
-          className="rounded-full p-1.5 text-stone-700 hover:bg-stone-100"
-        >
-          <X className="h-5 w-5" />
-        </button>
-
-        <div className="flex items-center gap-1.5 text-base font-bold text-stone-900">
-          <span>{cliente.puntos_actuales}</span>
-          <span className="text-[#e5a93c]">★</span>
-        </div>
-
-        <button
-          type="button"
-          onClick={handleRefresh}
-          disabled={isRefreshing}
-          aria-label="Actualizar puntos"
-          className="rounded-full p-1.5 text-stone-700 hover:bg-stone-100 disabled:opacity-50"
-        >
-          <RotateCw
-            className={`h-5 w-5 ${isRefreshing ? "animate-spin" : ""}`}
-          />
-        </button>
-      </header>
-
-      <div className="mx-auto max-w-md space-y-5 px-4 pt-5">
-        <div className="flex items-end justify-between">
+    <main className="min-h-screen bg-[#f9f6ee] px-4 py-6 text-stone-900">
+      <div className="mx-auto max-w-md space-y-5">
+        <header className="flex items-center justify-between">
           <div>
-            <h1 className="text-2xl font-bold text-stone-900">Tu Tarjeta</h1>
+            <h1 className="text-2xl font-bold text-[#1b3317]">Tu Tarjeta</h1>
             <p className="text-xs text-stone-500">
               Socio #{String(cliente.codigo_socio).padStart(6, "0")}
             </p>
           </div>
           <Link
             href="/menu"
-            className="rounded-xl bg-[#e35d20] px-4 py-2 text-xs font-semibold text-white shadow-sm hover:bg-[#c84f18]"
+            className="rounded-xl bg-[#e35d20] px-4 py-2 text-xs font-semibold text-white hover:bg-[#c84f18]"
           >
             Ir al menú y precios
           </Link>
-        </div>
+        </header>
 
-        <TarjetaSocioCard cliente={cliente} />
+        <TarjetaSocioCard
+          cliente={cliente}
+          onCambiarModelo={handleCambiarModelo}
+          cambiandoModelo={isPending}
+        />
 
-        <AvancePuntosBox puntos={cliente.puntos_actuales} meta={100} />
+        {errorMsg && (
+          <p className="rounded-xl bg-red-50 px-3.5 py-2.5 text-xs font-medium text-red-700">
+            {errorMsg}
+          </p>
+        )}
 
-        <div className="flex items-center justify-between pt-2 text-xs text-stone-500">
-          <Link href="/club" className="underline underline-offset-4">
-            Cambiar de socio
+        <section className="rounded-2xl border border-stone-200 bg-white p-5 shadow-sm">
+          <div className="flex items-center justify-between">
+            <span className="text-xs font-semibold uppercase tracking-wider text-stone-500">
+              Saldo de estrellas
+            </span>
+            <button
+              type="button"
+              onClick={cargarTarjeta}
+              className="text-xs font-semibold text-[#1b3317] underline"
+            >
+              Actualizar
+            </button>
+          </div>
+          <p className="mt-1 text-4xl font-extrabold text-[#1b3317]">
+            {cliente.puntos_actuales}★
+          </p>
+          <div className="mt-3 h-2.5 w-full overflow-hidden rounded-full bg-stone-200">
+            <div
+              className="h-full rounded-full bg-[#e5a93c] transition-all"
+              style={{ width: `${progreso}%` }}
+            />
+          </div>
+          <p className="mt-2 text-xs text-stone-600">
+            {faltan === 0
+              ? "¡Ya alcanzaste los 100★! Pedí tu beneficio en caja."
+              : `Te faltan ${faltan}★ para canjear tu beneficio de 100 puntos.`}
+          </p>
+        </section>
+
+        <div className="flex items-center justify-between text-xs text-stone-500">
+          <Link href="/" className="underline">
+            Inicio
           </Link>
-          <button
-            type="button"
-            onClick={handleSalir}
-            className="underline underline-offset-4"
-          >
-            Cerrar sesión
-          </button>
+          <Link href="/club" className="underline">
+            Cambiar de cuenta
+          </Link>
         </div>
       </div>
     </main>
