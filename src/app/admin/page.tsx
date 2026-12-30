@@ -14,33 +14,63 @@ import {
   verificarSesionAdmin,
 } from "@/app/actions/admin-auth";
 import {
-  buscarClienteAdminCaja,
+  ajustarPuntosSocioAdmin,
+  buscarClientesAdminCaja,
+  obtenerResumenCajaHoy,
   registrarMovimientoCaja,
   resolverPedidoQrCaja,
 } from "@/app/actions/admin-caja";
+import {
+  marcarPedidoCompartidoCobrado,
+  resolverPedidoCompartidoAdmin,
+} from "@/app/actions/pedidos-qr";
 import {
   listarProductosAdmin,
   type ProductoAdmin,
 } from "@/app/actions/admin-productos";
 import EscanerQrCaja from "@/components/EscanerQrCaja";
 import GestionProductosAdmin from "@/components/GestionProductosAdmin";
+import GraficosCajaAdmin from "@/components/GraficosCajaAdmin";
 
 const PESOS_POR_PUNTO = 1000;
+
+interface ResumenHoy {
+  totalHoy: number;
+  efectivoHoy: number;
+  bancoProvinciaHoy: number;
+  comprasCount: number;
+  canjesCount: number;
+}
+
+type PestanaAdmin =
+  | "caja"
+  | "alta"
+  | "productos"
+  | "estadisticas"
+  | "puntos_manuales";
 
 function AdminCajaContenido() {
   const router = useRouter();
   const searchParams = useSearchParams();
-  const pedidoUrl =
-    searchParams.get("pedido") ?? searchParams.get("qr") ?? "";
+  const pedidoUrl = searchParams.get("pedido") ?? searchParams.get("qr") ?? "";
   const pedidoProcesadoRef = useRef<string | null>(null);
 
   const [autorizado, setAutorizado] = useState<boolean | null>(null);
   const [pin, setPin] = useState("");
-  const [pestana, setPestana] = useState<"caja" | "alta" | "productos">("caja");
+  const [pestana, setPestana] = useState<PestanaAdmin>("caja");
   const [camaraActiva, setCamaraActiva] = useState(false);
 
   const [busqueda, setBusqueda] = useState("");
+  const [resultadosBusqueda, setResultadosBusqueda] = useState<ClienteResumen[]>(
+    []
+  );
+  const [buscandoEnVivo, setBuscandoEnVivo] = useState(false);
   const [cliente, setCliente] = useState<ClienteResumen | null>(null);
+  const [codigoPedidoActivo, setCodigoPedidoActivo] = useState<string | null>(
+    null
+  );
+  const [ultimoTicket, setUltimoTicket] = useState<string | null>(null);
+  const [resumenHoy, setResumenHoy] = useState<ResumenHoy | null>(null);
 
   const [productos, setProductos] = useState<ProductoAdmin[]>([]);
   const [cantidades, setCantidades] = useState<Record<string, number>>({});
@@ -50,6 +80,16 @@ function AdminCajaContenido() {
     "banco_provincia"
   );
   const [nota, setNota] = useState("");
+
+  // Pestaña: Puntos manuales (demo / correcciones)
+  const [busquedaPuntos, setBusquedaPuntos] = useState("");
+  const [resultadosPuntos, setResultadosPuntos] = useState<ClienteResumen[]>(
+    []
+  );
+  const [buscandoPuntosEnVivo, setBuscandoPuntosEnVivo] = useState(false);
+  const [deltaAjuste, setDeltaAjuste] = useState("100");
+  const [afectarHistorico, setAfectarHistorico] = useState(true);
+  const [motivoAjuste, setMotivoAjuste] = useState("Demo / ajuste manual");
 
   // Alta rápida en feria (PIN inicial siempre 1111)
   const [altaDni, setAltaDni] = useState("");
@@ -63,10 +103,16 @@ function AdminCajaContenido() {
   } | null>(null);
   const [isPending, startTransition] = useTransition();
 
+  const refrescarResumenHoy = async () => {
+    const res = await obtenerResumenCajaHoy();
+    if (res.ok && res.resumen) setResumenHoy(res.resumen);
+  };
+
   const aplicarLecturaQr = async (raw: string, limpiarQueryUrl = false) => {
     const limpio = raw.trim();
     if (!limpio) return;
     setMensaje(null);
+    setResultadosBusqueda([]);
 
     if (limpio.toUpperCase().startsWith("LMORD|")) {
       const res = await resolverPedidoQrCaja(limpio);
@@ -77,6 +123,7 @@ function AdminCajaContenido() {
         });
         return;
       }
+      setCodigoPedidoActivo(null);
       setCliente(res.pedido.cliente);
       setCantidades(res.pedido.cantidades);
       setMontoManual(String(res.pedido.totalCalculado));
@@ -85,16 +132,9 @@ function AdminCajaContenido() {
       setPestana("caja");
       setMensaje({
         tipo: "ok",
-        texto: res.pedido.cliente
-          ? `Pedido cargado para ${
-              `${res.pedido.cliente.nombre} ${res.pedido.cliente.apellido}`.trim() ||
-              `Socio #${String(res.pedido.cliente.codigo_socio).padStart(6, "0")}`
-            }. Confirmá el cobro para acreditar.`
-          : "Pedido cargado. Buscá o seleccioná el socio por DNI para acreditar puntos.",
+        texto: "Pedido cargado desde QR. Confirmá el cobro para acreditar.",
       });
-      if (limpiarQueryUrl) {
-        router.replace("/admin");
-      }
+      if (limpiarQueryUrl) router.replace("/admin");
       return;
     }
 
@@ -111,14 +151,42 @@ function AdminCajaContenido() {
       }
       setCliente(res.cliente);
       setCamaraActiva(false);
-      if (limpiarQueryUrl) {
-        router.replace("/admin");
-      }
+      if (limpiarQueryUrl) router.replace("/admin");
       return;
     }
 
-    const res = await buscarClienteAdminCaja(limpio);
-    if (!res.ok || !res.cliente) {
+    if (/^lm_[0-9a-f]+$/i.test(limpio)) {
+      const res = await resolverPedidoCompartidoAdmin(limpio);
+      if (!res.ok || !res.pedido) {
+        setMensaje({
+          tipo: "error",
+          texto: res.error || "No se pudo abrir el link de pedido.",
+        });
+        if (limpiarQueryUrl) router.replace("/admin");
+        return;
+      }
+      setCodigoPedidoActivo(res.pedido.codigoCorto);
+      setCliente(res.pedido.cliente);
+      setCantidades(res.pedido.cantidades);
+      setMontoManual(String(res.pedido.totalCalculado));
+      setNota(res.pedido.resumenItems);
+      setCamaraActiva(false);
+      setPestana("caja");
+      setMensaje({
+        tipo: "ok",
+        texto: res.pedido.cliente
+          ? `Pedido ${res.pedido.codigoCorto} cargado para ${
+              `${res.pedido.cliente.nombre} ${res.pedido.cliente.apellido}`.trim() ||
+              `Socio #${String(res.pedido.cliente.codigo_socio).padStart(6, "0")}`
+            }.`
+          : `Pedido ${res.pedido.codigoCorto} cargado. Buscá el socio para acreditar.`,
+      });
+      if (limpiarQueryUrl) router.replace("/admin");
+      return;
+    }
+
+    const res = await buscarClientesAdminCaja(limpio);
+    if (!res.ok || !res.clientes || res.clientes.length === 0) {
       setCliente(null);
       setMensaje({
         tipo: "error",
@@ -126,11 +194,15 @@ function AdminCajaContenido() {
       });
       return;
     }
-    setCliente(res.cliente);
-    setCamaraActiva(false);
-    if (limpiarQueryUrl) {
-      router.replace("/admin");
+
+    if (res.clientes.length === 1) {
+      setCliente(res.clientes[0]);
+      setResultadosBusqueda([]);
+    } else {
+      setResultadosBusqueda(res.clientes);
     }
+    setCamaraActiva(false);
+    if (limpiarQueryUrl) router.replace("/admin");
   };
 
   useEffect(() => {
@@ -139,6 +211,7 @@ function AdminCajaContenido() {
       if (ok) {
         const res = await listarProductosAdmin();
         if (res.ok && res.productos) setProductos(res.productos);
+        await refrescarResumenHoy();
       }
     });
   }, []);
@@ -154,6 +227,74 @@ function AdminCajaContenido() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [autorizado, pedidoUrl]);
 
+  // Búsqueda en vivo en Caja (debounce 250ms)
+  useEffect(() => {
+    if (!autorizado || pestana !== "caja") return;
+    const q = busqueda.trim();
+    if (q.length < 2) {
+      setResultadosBusqueda([]);
+      setBuscandoEnVivo(false);
+      return;
+    }
+    if (
+      q.toUpperCase().startsWith("LMORD|") ||
+      q.toUpperCase().startsWith("LASMARIAS:") ||
+      /^lm_[0-9a-f]+$/i.test(q)
+    ) {
+      return;
+    }
+
+    let cancelado = false;
+    setBuscandoEnVivo(true);
+    const timer = window.setTimeout(async () => {
+      const res = await buscarClientesAdminCaja(q);
+      if (cancelado) return;
+      setBuscandoEnVivo(false);
+      if (res.ok && res.clientes) {
+        setResultadosBusqueda(res.clientes);
+      } else {
+        setResultadosBusqueda([]);
+      }
+    }, 250);
+
+    return () => {
+      cancelado = true;
+      window.clearTimeout(timer);
+    };
+  }, [autorizado, pestana, busqueda]);
+
+  // Búsqueda en vivo en Puntos manuales (debounce 250ms)
+  useEffect(() => {
+    if (!autorizado || pestana !== "puntos_manuales") return;
+    const q = busquedaPuntos.trim();
+    if (q.length < 2) {
+      setResultadosPuntos([]);
+      setBuscandoPuntosEnVivo(false);
+      return;
+    }
+
+    let cancelado = false;
+    setBuscandoPuntosEnVivo(true);
+    const timer = window.setTimeout(async () => {
+      const res = await buscarClientesAdminCaja(q);
+      if (cancelado) return;
+      setBuscandoPuntosEnVivo(false);
+      if (res.ok && res.clientes) {
+        setResultadosPuntos(res.clientes);
+        if (res.clientes.length === 1) {
+          setCliente(res.clientes[0]);
+        }
+      } else {
+        setResultadosPuntos([]);
+      }
+    }, 250);
+
+    return () => {
+      cancelado = true;
+      window.clearTimeout(timer);
+    };
+  }, [autorizado, pestana, busquedaPuntos]);
+
   const handleLogin = (e: React.FormEvent) => {
     e.preventDefault();
     setMensaje(null);
@@ -167,6 +308,7 @@ function AdminCajaContenido() {
       setPin("");
       const prodRes = await listarProductosAdmin();
       if (prodRes.ok && prodRes.productos) setProductos(prodRes.productos);
+      await refrescarResumenHoy();
     });
   };
 
@@ -177,6 +319,9 @@ function AdminCajaContenido() {
       await logoutAdmin();
       setAutorizado(false);
       setCliente(null);
+      setResultadosBusqueda([]);
+      setResultadosPuntos([]);
+      setCodigoPedidoActivo(null);
     });
   };
 
@@ -200,7 +345,6 @@ function AdminCajaContenido() {
   };
 
   const productosDisponibles = productos.filter((p) => p.disponible);
-
   const subtotalProductos = productos.reduce(
     (acc, prod) => acc + Number(prod.precio) * (cantidades[prod.id] || 0),
     0
@@ -226,6 +370,8 @@ function AdminCajaContenido() {
       .map((p) => `${cantidades[p.id]}x ${p.nombre}`)
       .join(", ");
 
+    const detalleFinal = [resumenItems || nota].filter(Boolean).join(" - ");
+
     setMensaje(null);
     startTransition(async () => {
       const res = await registrarMovimientoCaja({
@@ -234,7 +380,7 @@ function AdminCajaContenido() {
         montoArs: totalCobrar,
         puntos: puntosCalculados,
         medioPago,
-        nota: [resumenItems || nota].filter(Boolean).join(" - "),
+        nota: detalleFinal,
       });
       if (!res.ok) {
         setMensaje({
@@ -243,21 +389,41 @@ function AdminCajaContenido() {
         });
         return;
       }
-      setCliente({
+
+      if (codigoPedidoActivo) {
+        await marcarPedidoCompartidoCobrado(codigoPedidoActivo);
+        setCodigoPedidoActivo(null);
+      }
+
+      const actualizado: ClienteResumen = {
         ...cliente,
         puntos_actuales: res.nuevoSaldo ?? cliente.puntos_actuales,
-      });
+        puntos_historico: res.nuevoHistorico ?? cliente.puntos_historico,
+      };
+      setCliente(actualizado);
       setCantidades({});
       setMontoManual("");
       setPuntosExtra("0");
       setNota("");
+
       const nombreSocio =
         `${cliente.nombre} ${cliente.apellido}`.trim() ||
         `Socio #${String(cliente.codigo_socio).padStart(6, "0")}`;
+
+      setUltimoTicket(
+        `Las María's · ${nombreSocio} (#${String(cliente.codigo_socio).padStart(6, "0")})\n` +
+          `Detalle: ${detalleFinal || "Compra en feria"}\n` +
+          `Total: $${totalCobrar.toLocaleString("es-AR")} (${
+            medioPago === "efectivo" ? "Efectivo" : "Banco Provincia"
+          })\n` +
+          `Acreditado: +${puntosCalculados}★ · Saldo: ${res.nuevoSaldo}★`
+      );
+
       setMensaje({
         tipo: "ok",
         texto: `Acreditados +${puntosCalculados}★ a ${nombreSocio}. Nuevo saldo: ${res.nuevoSaldo}★.`,
       });
+      await refrescarResumenHoy();
     });
   };
 
@@ -287,6 +453,56 @@ function AdminCajaContenido() {
       setMensaje({
         tipo: "ok",
         texto: `Canjeados 100★. Saldo actual: ${res.nuevoSaldo}★.`,
+      });
+      await refrescarResumenHoy();
+    });
+  };
+
+  const aplicarAjusteManual = (deltaOverride?: number) => {
+    if (!cliente) return;
+    const delta =
+      deltaOverride !== undefined
+        ? deltaOverride
+        : parseInt(deltaAjuste, 10) || 0;
+
+    if (delta === 0) {
+      setMensaje({
+        tipo: "error",
+        texto: "Ingresá un número distinto de 0 para ajustar puntos.",
+      });
+      return;
+    }
+
+    setMensaje(null);
+    startTransition(async () => {
+      const res = await ajustarPuntosSocioAdmin({
+        clienteId: cliente.id,
+        deltaPuntos: delta,
+        afectarHistorico,
+        motivo: motivoAjuste,
+      });
+      if (!res.ok) {
+        setMensaje({
+          tipo: "error",
+          texto: res.error || "No se pudo ajustar los puntos.",
+        });
+        return;
+      }
+
+      const actualizado: ClienteResumen = {
+        ...cliente,
+        puntos_actuales: res.nuevoSaldo ?? cliente.puntos_actuales,
+        puntos_historico: res.nuevoHistorico ?? cliente.puntos_historico,
+      };
+      setCliente(actualizado);
+      setResultadosPuntos((prev) =>
+        prev.map((item) => (item.id === actualizado.id ? actualizado : item))
+      );
+
+      const signo = delta > 0 ? `+${delta}` : String(delta);
+      setMensaje({
+        tipo: "ok",
+        texto: `Ajuste ${signo}★ aplicado. Saldo: ${res.nuevoSaldo}★ · Histórico: ${res.nuevoHistorico}★.`,
       });
     });
   };
@@ -340,9 +556,7 @@ function AdminCajaContenido() {
             Caja Las María&apos;s
           </h1>
           <p className="mt-1 text-xs text-stone-500">
-            {pedidoUrl
-              ? "Ingresá el PIN de caja para abrir y cargar el pedido del link."
-              : "Ingresá el PIN de caja para operar."}
+            Ingresá el PIN de caja para operar.
           </p>
           <input
             type="password"
@@ -398,6 +612,35 @@ function AdminCajaContenido() {
           </div>
         </header>
 
+        {resumenHoy && (
+          <section className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+            <div className="rounded-2xl border border-stone-200 bg-white p-3.5">
+              <p className="text-[11px] text-stone-500">Total hoy</p>
+              <p className="text-lg font-extrabold text-[#1b3317]">
+                ${resumenHoy.totalHoy.toLocaleString("es-AR")}
+              </p>
+            </div>
+            <div className="rounded-2xl border border-stone-200 bg-white p-3.5">
+              <p className="text-[11px] text-stone-500">Banco Prov. / Billetera</p>
+              <p className="text-lg font-extrabold text-stone-800">
+                ${resumenHoy.bancoProvinciaHoy.toLocaleString("es-AR")}
+              </p>
+            </div>
+            <div className="rounded-2xl border border-stone-200 bg-white p-3.5">
+              <p className="text-[11px] text-stone-500">Efectivo</p>
+              <p className="text-lg font-extrabold text-stone-800">
+                ${resumenHoy.efectivoHoy.toLocaleString("es-AR")}
+              </p>
+            </div>
+            <div className="rounded-2xl border border-stone-200 bg-white p-3.5">
+              <p className="text-[11px] text-stone-500">Compras / Canjes</p>
+              <p className="text-lg font-extrabold text-[#e35d20]">
+                {resumenHoy.comprasCount} / {resumenHoy.canjesCount}
+              </p>
+            </div>
+          </section>
+        )}
+
         <div className="flex flex-wrap gap-2">
           <button
             type="button"
@@ -438,6 +681,37 @@ function AdminCajaContenido() {
           >
             Productos
           </button>
+          <button
+            type="button"
+            onClick={() => {
+              setCamaraActiva(false);
+              setPestana("estadisticas");
+            }}
+            className={`rounded-xl px-4 py-2 text-xs font-semibold ${
+              pestana === "estadisticas"
+                ? "bg-[#1b3317] text-white"
+                : "bg-white text-stone-700"
+            }`}
+          >
+            Estadísticas
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setCamaraActiva(false);
+              setPestana("puntos_manuales");
+              if (cliente && !busquedaPuntos) {
+                setBusquedaPuntos(String(cliente.codigo_socio));
+              }
+            }}
+            className={`rounded-xl px-4 py-2 text-xs font-semibold ${
+              pestana === "puntos_manuales"
+                ? "bg-[#1b3317] text-white"
+                : "bg-white text-stone-700"
+            }`}
+          >
+            Puntos manuales
+          </button>
         </div>
 
         {mensaje && (
@@ -452,6 +726,26 @@ function AdminCajaContenido() {
           </div>
         )}
 
+        {ultimoTicket && (
+          <section className="rounded-2xl border border-stone-200 bg-white p-4 shadow-sm">
+            <div className="flex items-center justify-between gap-2">
+              <p className="text-xs font-bold uppercase tracking-wider text-[#1b3317]">
+                Último comprobante
+              </p>
+              <button
+                type="button"
+                onClick={() => navigator.clipboard.writeText(ultimoTicket)}
+                className="rounded-lg border border-stone-300 px-3 py-1 text-xs font-semibold text-stone-700"
+              >
+                Copiar ticket
+              </button>
+            </div>
+            <pre className="mt-2 whitespace-pre-wrap rounded-xl bg-[#f9f6ee] p-3 font-mono text-xs text-stone-800">
+              {ultimoTicket}
+            </pre>
+          </section>
+        )}
+
         {pestana === "alta" ? (
           <form
             onSubmit={handleAltaRapida}
@@ -462,8 +756,8 @@ function AdminCajaContenido() {
             </h2>
             <p className="text-xs text-stone-500">
               Se crea con el DNI del cliente y PIN numérico inicial{" "}
-              <strong className="font-mono">1111</strong>. Nombre y apellido
-              son opcionales.
+              <strong className="font-mono">1111</strong>. Nombre y apellido son
+              opcionales.
             </p>
             <input
               type="text"
@@ -512,6 +806,141 @@ function AdminCajaContenido() {
             onCambio={setProductos}
             onMensaje={(msg) => setMensaje(msg)}
           />
+        ) : pestana === "estadisticas" ? (
+          <GraficosCajaAdmin />
+        ) : pestana === "puntos_manuales" ? (
+          <section className="max-w-xl space-y-4 rounded-2xl border border-stone-200 bg-white p-5 shadow-sm">
+            <div>
+              <h2 className="text-base font-bold text-[#1b3317]">
+                Puntos manuales (demo / correcciones)
+              </h2>
+              <p className="text-xs text-stone-500">
+                Escribí N° de socio, DNI o nombre y apellido (con o sin tildes)
+                para buscar al instante.
+              </p>
+            </div>
+
+            <div className="relative">
+              <input
+                type="text"
+                value={busquedaPuntos}
+                onChange={(e) => setBusquedaPuntos(e.target.value)}
+                placeholder="Nombre, DNI, socio o código de pedido..."
+                className="w-full rounded-xl border border-stone-300 px-3.5 py-2.5 text-sm"
+              />
+              {buscandoPuntosEnVivo && (
+                <span className="absolute right-3 top-3 text-[11px] text-stone-400">
+                  Buscando...
+                </span>
+              )}
+            </div>
+
+            {resultadosPuntos.length > 0 && (
+              <div className="space-y-1.5 rounded-xl border border-stone-200 bg-[#f9f6ee] p-2.5">
+                {resultadosPuntos.map((item) => (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => {
+                      setCliente(item);
+                      setResultadosPuntos([]);
+                    }}
+                    className={`flex w-full items-center justify-between rounded-lg px-3 py-2 text-left text-xs ${
+                      cliente?.id === item.id
+                        ? "bg-[#1b3317] text-white"
+                        : "bg-white text-stone-800 hover:bg-stone-100"
+                    }`}
+                  >
+                    <span className="font-semibold">
+                      {`${item.nombre} ${item.apellido}`.trim() || "Socio"}{" "}
+                      · #{String(item.codigo_socio).padStart(6, "0")}
+                    </span>
+                    <span className="font-mono">
+                      DNI {item.dni} · {item.puntos_actuales}★
+                    </span>
+                  </button>
+                ))}
+              </div>
+            )}
+
+            {cliente ? (
+              <div className="space-y-3 rounded-2xl border border-[#1b3317]/20 bg-[#f9f6ee] p-4">
+                <div className="flex items-start justify-between gap-2">
+                  <div>
+                    <p className="text-base font-bold text-[#1b3317]">
+                      {`${cliente.nombre} ${cliente.apellido}`.trim() ||
+                        "Socio Club Las María's"}
+                    </p>
+                    <p className="text-xs text-stone-600">
+                      DNI {cliente.dni} · Socio #
+                      {String(cliente.codigo_socio).padStart(6, "0")}
+                    </p>
+                    <p className="mt-0.5 text-xs font-semibold text-[#e35d20]">
+                      Histórico de nivel: {cliente.puntos_historico}★
+                    </p>
+                  </div>
+                  <span className="rounded-lg bg-[#0d0d0d] px-3 py-1 text-sm font-bold text-[#e5a93c]">
+                    {cliente.puntos_actuales}★
+                  </span>
+                </div>
+
+                <div className="flex flex-wrap gap-1.5">
+                  {[100, 300, -100, -300].map((v) => (
+                    <button
+                      key={v}
+                      type="button"
+                      disabled={isPending}
+                      onClick={() => aplicarAjusteManual(v)}
+                      className="rounded-lg border border-stone-300 bg-white px-3 py-1 font-mono text-xs font-bold text-stone-800 hover:bg-stone-100"
+                    >
+                      {v > 0 ? `+${v}★` : `${v}★`}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="grid grid-cols-2 gap-2">
+                  <input
+                    type="number"
+                    value={deltaAjuste}
+                    onChange={(e) => setDeltaAjuste(e.target.value)}
+                    placeholder="+50 o -50"
+                    className="rounded-xl border border-stone-300 bg-white px-3 py-2 text-sm"
+                  />
+                  <input
+                    type="text"
+                    value={motivoAjuste}
+                    onChange={(e) => setMotivoAjuste(e.target.value)}
+                    placeholder="Motivo"
+                    className="rounded-xl border border-stone-300 bg-white px-3 py-2 text-sm"
+                  />
+                </div>
+
+                <label className="flex items-center gap-2 text-xs text-stone-700">
+                  <input
+                    type="checkbox"
+                    checked={afectarHistorico}
+                    onChange={(e) => setAfectarHistorico(e.target.checked)}
+                    className="rounded border-stone-300"
+                  />
+                  También modificar histórico de nivel (para probar subidas y
+                  bajadas de tarjeta)
+                </label>
+
+                <button
+                  type="button"
+                  disabled={isPending}
+                  onClick={() => aplicarAjusteManual()}
+                  className="w-full rounded-xl bg-[#1b3317] py-2.5 text-sm font-semibold text-white hover:bg-[#254420]"
+                >
+                  Aplicar ajuste manual
+                </button>
+              </div>
+            ) : (
+              <p className="rounded-xl bg-[#f9f6ee] px-4 py-3 text-xs text-stone-600">
+                Escribí arriba para elegir un socio y aplicar puntos manuales.
+              </p>
+            )}
+          </section>
         ) : (
           <div className="grid gap-5 lg:grid-cols-2">
             <section className="space-y-4 rounded-2xl border border-stone-200 bg-white p-5 shadow-sm">
@@ -535,27 +964,64 @@ function AdminCajaContenido() {
                 />
               )}
 
-              <div className="flex gap-2">
+              <div className="relative">
                 <input
                   type="text"
                   value={busqueda}
                   onChange={(e) => setBusqueda(e.target.value)}
-                  placeholder="DNI o Numero de Socio"
-                  className="flex-1 rounded-xl border border-stone-300 px-3 py-2 text-sm"
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      procesarLecturaQr(busqueda);
+                    }
+                  }}
+                  placeholder="Nombre, DNI, socio o código de pedido..."
+                  className="w-full rounded-xl border border-stone-300 px-3.5 py-2.5 text-sm"
                 />
-                <button
-                  type="button"
-                  disabled={isPending}
-                  onClick={() => procesarLecturaQr(busqueda)}
-                  className="rounded-xl bg-stone-900 px-4 py-2 text-xs font-semibold text-white"
-                >
-                  Buscar
-                </button>
+                {buscandoEnVivo && (
+                  <span className="absolute right-3 top-3 text-[11px] text-stone-400">
+                    Buscando...
+                  </span>
+                )}
               </div>
+
+              {resultadosBusqueda.length > 0 && (
+                <div className="space-y-1.5 rounded-xl border border-stone-200 bg-[#f9f6ee] p-2.5">
+                  <p className="text-[11px] font-semibold text-stone-600">
+                    Elegí un socio:
+                  </p>
+                  {resultadosBusqueda.map((item) => (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => {
+                        setCliente(item);
+                        setResultadosBusqueda([]);
+                      }}
+                      className="flex w-full items-center justify-between rounded-lg bg-white px-3 py-2 text-left text-xs text-stone-800 hover:bg-stone-100"
+                    >
+                      <span className="font-semibold">
+                        {`${item.nombre} ${item.apellido}`.trim() || "Socio"}{" "}
+                        · #{String(item.codigo_socio).padStart(6, "0")}
+                      </span>
+                      <span className="font-mono">
+                        DNI {item.dni} · {item.puntos_actuales}★
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              {codigoPedidoActivo && (
+                <p className="rounded-xl bg-[#f9f6ee] px-3 py-2 text-xs font-semibold text-[#1b3317]">
+                  Link pendiente:{" "}
+                  <span className="font-mono">{codigoPedidoActivo}</span>
+                </p>
+              )}
 
               {cliente && (
                 <div className="rounded-2xl border border-[#1b3317]/20 bg-[#f9f6ee] p-4">
-                  <div className="flex items-start justify-between">
+                  <div className="flex items-start justify-between gap-2">
                     <div>
                       <p className="text-base font-bold text-[#1b3317]">
                         {`${cliente.nombre} ${cliente.apellido}`.trim() ||
@@ -564,6 +1030,9 @@ function AdminCajaContenido() {
                       <p className="text-xs text-stone-600">
                         DNI {cliente.dni} · Socio #
                         {String(cliente.codigo_socio).padStart(6, "0")}
+                      </p>
+                      <p className="mt-0.5 text-[11px] font-semibold text-[#e35d20]">
+                        Histórico de nivel: {cliente.puntos_historico}★
                       </p>
                     </div>
                     <span className="rounded-lg bg-[#0d0d0d] px-3 py-1 text-sm font-bold text-[#e5a93c]">

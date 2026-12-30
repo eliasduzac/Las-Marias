@@ -6,6 +6,8 @@ import { createClient } from "@supabase/supabase-js";
 import { QRCodeSVG } from "qrcode.react";
 import { codificarPedidoQr } from "@/lib/pedido-qr";
 import { construirLinkPedidoAdmin } from "@/lib/pedido-link";
+import { crearPedidoQrCompartible } from "@/app/actions/pedidos-qr";
+import { leerSesionSocio } from "@/lib/sesion-socio";
 
 interface Producto {
   id: string;
@@ -16,25 +18,42 @@ interface Producto {
   disponible: boolean;
 }
 
-const STORAGE_KEY = "las_marias_socio_codigo";
-const STORAGE_TOKEN_KEY = "las_marias_qr_token";
+const STORAGE_MENU_CACHE = "las_marias_menu_cache";
 
 export default function MenuPage() {
   const [productos, setProductos] = useState<Producto[]>([]);
   const [cargando, setCargando] = useState(true);
+  const [offlineMode, setOfflineMode] = useState(false);
+  const [categoriaActiva, setCategoriaActiva] = useState<string>("Todas");
   const [codigoSocio, setCodigoSocio] = useState<string | null>(null);
   const [qrToken, setQrToken] = useState<string | null>(null);
   const [carrito, setCarrito] = useState<Record<string, number>>({});
   const [mostrarQrPedido, setMostrarQrPedido] = useState(false);
+  const [linkCompartible, setLinkCompartible] = useState<string>("");
+  const [generandoLink, setGenerandoLink] = useState(false);
+  const [errorLink, setErrorLink] = useState<string | null>(null);
   const [copiadoLink, setCopiadoLink] = useState(false);
 
   useEffect(() => {
-    setCodigoSocio(window.localStorage.getItem(STORAGE_KEY));
-    setQrToken(window.localStorage.getItem(STORAGE_TOKEN_KEY));
+    const sesion = leerSesionSocio();
+    setCodigoSocio(sesion.codigoSocio);
+    setQrToken(sesion.qrToken);
+
+    const cachedRaw = window.localStorage.getItem(STORAGE_MENU_CACHE);
+    if (cachedRaw) {
+      try {
+        const cached = JSON.parse(cachedRaw) as Producto[];
+        if (Array.isArray(cached) && cached.length > 0) {
+          setProductos(cached);
+          setCargando(false);
+        }
+      } catch {
+        // ignorar caché corrupto
+      }
+    }
 
     const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
     const anonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
-
     if (!url || !anonKey) {
       setCargando(false);
       return;
@@ -46,11 +65,30 @@ export default function MenuPage() {
       .select("id, nombre, descripcion, precio, categoria, disponible")
       .eq("disponible", true)
       .order("categoria", { ascending: true })
-      .then(({ data }) => {
-        if (data) setProductos(data);
+      .then(({ data, error }) => {
+        if (error) {
+          setOfflineMode(true);
+        } else if (data) {
+          setProductos(data);
+          setOfflineMode(false);
+          window.localStorage.setItem(STORAGE_MENU_CACHE, JSON.stringify(data));
+        }
         setCargando(false);
       });
   }, []);
+
+  const categorias = useMemo(() => {
+    const set = new Set<string>();
+    for (const p of productos) {
+      if (p.categoria) set.add(p.categoria);
+    }
+    return ["Todas", ...Array.from(set)];
+  }, [productos]);
+
+  const productosFiltrados = useMemo(() => {
+    if (categoriaActiva === "Todas") return productos;
+    return productos.filter((p) => p.categoria === categoriaActiva);
+  }, [productos, categoriaActiva]);
 
   const cambiarCantidad = (id: string, delta: number) => {
     setCarrito((prev) => {
@@ -93,18 +131,39 @@ export default function MenuPage() {
     [codigoSocio, carrito]
   );
 
-  const linkPedidoCaja = useMemo(
-    () =>
-      construirLinkPedidoAdmin({
-        cantidades: carrito,
-        qrToken: qrToken || codigoSocio,
-      }),
-    [carrito, qrToken, codigoSocio]
-  );
+  const abrirModalPedido = async () => {
+    setCopiadoLink(false);
+    setErrorLink(null);
+    setGenerandoLink(true);
+    setMostrarQrPedido(true);
+
+    const fallbackLink = construirLinkPedidoAdmin({
+      cantidades: carrito,
+      qrToken: qrToken || codigoSocio,
+    });
+
+    const res = await crearPedidoQrCompartible({
+      cantidades: carrito,
+      qrToken,
+      codigoSocio,
+    });
+
+    if (res.ok && res.codigoCorto) {
+      const origin = window.location.origin;
+      setLinkCompartible(
+        `${origin}/admin?pedido=${encodeURIComponent(res.codigoCorto)}`
+      );
+    } else {
+      setLinkCompartible(fallbackLink);
+      if (res.error) setErrorLink(res.error);
+    }
+    setGenerandoLink(false);
+  };
 
   const handleCopiarLink = async () => {
+    if (!linkCompartible) return;
     try {
-      await navigator.clipboard.writeText(linkPedidoCaja);
+      await navigator.clipboard.writeText(linkCompartible);
       setCopiadoLink(true);
       window.setTimeout(() => setCopiadoLink(false), 2500);
     } catch {
@@ -115,7 +174,7 @@ export default function MenuPage() {
   const mensajeWhatsApp = encodeURIComponent(
     `Hola! Te paso el link de mi pedido para caja${
       resumenItems ? ` (${resumenItems})` : ""
-    } - Total estimado $${totalArs.toLocaleString("es-AR")}:\n${linkPedidoCaja}`
+    } - Total estimado $${totalArs.toLocaleString("es-AR")}:\n${linkCompartible}`
   );
 
   return (
@@ -126,9 +185,7 @@ export default function MenuPage() {
             <p className="text-xs font-semibold uppercase tracking-wider text-[#e35d20]">
               Sabores sin Gluten
             </p>
-            <h1 className="text-2xl font-bold text-[#1b3317]">
-              Menú y precios
-            </h1>
+            <h1 className="text-2xl font-bold text-[#1b3317]">Menú y precios</h1>
           </div>
 
           <div className="flex items-center gap-2">
@@ -147,17 +204,48 @@ export default function MenuPage() {
           </div>
         </header>
 
+        <div className="mt-4 flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-[#1b3317]/15 bg-white px-4 py-2.5 text-xs text-stone-700">
+          <span>
+            Cada <strong>$1.000</strong> sumás <strong>1★</strong> · A los{" "}
+            <strong>100★</strong> tenés beneficio en caja.
+          </span>
+          {offlineMode && (
+            <span className="rounded-full bg-amber-100 px-2.5 py-0.5 font-semibold text-amber-900">
+              Modo caché
+            </span>
+          )}
+        </div>
+
+        {categorias.length > 1 && (
+          <div className="mt-3 flex flex-wrap gap-2">
+            {categorias.map((cat) => (
+              <button
+                key={cat}
+                type="button"
+                onClick={() => setCategoriaActiva(cat)}
+                className={`rounded-full px-3.5 py-1.5 text-xs font-semibold transition ${
+                  categoriaActiva === cat
+                    ? "bg-[#1b3317] text-white"
+                    : "border border-stone-300 bg-white text-stone-700"
+                }`}
+              >
+                {cat}
+              </button>
+            ))}
+          </div>
+        )}
+
         {cargando ? (
           <p className="mt-8 text-center text-sm text-stone-500">
             Cargando productos...
           </p>
-        ) : productos.length === 0 ? (
+        ) : productosFiltrados.length === 0 ? (
           <div className="mt-8 rounded-2xl border border-stone-200 bg-white p-6 text-center text-sm text-stone-600">
             No hay productos disponibles para mostrar en este momento.
           </div>
         ) : (
-          <div className="mt-6 grid gap-3 sm:grid-cols-2">
-            {productos.map((prod) => {
+          <div className="mt-5 grid gap-3 sm:grid-cols-2">
+            {productosFiltrados.map((prod) => {
               const cant = carrito[prod.id] || 0;
               return (
                 <article
@@ -229,10 +317,7 @@ export default function MenuPage() {
             </div>
             <button
               type="button"
-              onClick={() => {
-                setCopiadoLink(false);
-                setMostrarQrPedido(true);
-              }}
+              onClick={abrirModalPedido}
               className="rounded-xl bg-[#e35d20] px-5 py-3 text-sm font-semibold text-white shadow-sm hover:bg-[#c84f18]"
             >
               Generar QR de pedido
@@ -244,12 +329,9 @@ export default function MenuPage() {
       {mostrarQrPedido && (
         <div className="fixed inset-0 z-30 flex items-center justify-center bg-black/60 p-4">
           <div className="w-full max-w-sm rounded-3xl bg-white p-6 text-center shadow-xl">
-            <h2 className="text-lg font-bold text-[#1b3317]">
-              QR de tu pedido
-            </h2>
+            <h2 className="text-lg font-bold text-[#1b3317]">QR de tu pedido</h2>
             <p className="mt-1 text-xs text-stone-500">
-              Mostrá este QR en caja o compartí el link para cargar tu pedido y
-              sumar puntos.
+              Mostrá este QR en caja o compartí el link temporal (24 h).
             </p>
 
             <div className="mt-4 flex justify-center rounded-2xl border border-stone-200 bg-white p-4">
@@ -265,13 +347,24 @@ export default function MenuPage() {
                 : "Sin socio vinculado (podés indicar tu DNI en caja)"}
             </p>
 
+            {errorLink && (
+              <p className="mt-2 rounded-lg bg-amber-50 px-3 py-1.5 text-[11px] font-medium text-amber-900">
+                {errorLink}
+              </p>
+            )}
+
             <div className="mt-4 flex flex-col gap-2">
               <button
                 type="button"
+                disabled={generandoLink || !linkCompartible}
                 onClick={handleCopiarLink}
-                className="w-full rounded-xl border border-[#1b3317]/25 bg-[#f9f6ee] py-2.5 text-xs font-semibold text-[#1b3317] transition hover:bg-stone-100"
+                className="w-full rounded-xl border border-[#1b3317]/25 bg-[#f9f6ee] py-2.5 text-xs font-semibold text-[#1b3317] transition hover:bg-stone-100 disabled:opacity-60"
               >
-                {copiadoLink ? "¡Link copiado!" : "Copiar link para caja"}
+                {generandoLink
+                  ? "Generando link..."
+                  : copiadoLink
+                    ? "¡Link copiado!"
+                    : "Copiar link para caja"}
               </button>
 
               <a

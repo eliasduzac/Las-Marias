@@ -11,6 +11,16 @@ import {
 const CAMPOS_CLIENTE_CAJA =
   "id, codigo_socio, qr_token, dni, nombre, apellido, email, puntos_actuales, puntos_historico, modelo_tarjeta";
 
+function normalizarTextoLax(valor: string | null | undefined): string {
+  return (valor ?? "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
 function mapearClienteCaja(row: {
   id: string;
   codigo_socio: number;
@@ -43,9 +53,11 @@ function mapearClienteCaja(row: {
   };
 }
 
-export async function buscarClienteAdminCaja(
-  busqueda: string
-): Promise<{ ok: boolean; cliente?: ClienteResumen; error?: string }> {
+export async function buscarClientesAdminCaja(busqueda: string): Promise<{
+  ok: boolean;
+  clientes?: ClienteResumen[];
+  error?: string;
+}> {
   const autorizado = await verificarSesionAdmin();
   if (!autorizado) {
     return { ok: false, error: "Sesión de caja no autorizada." };
@@ -53,30 +65,85 @@ export async function buscarClienteAdminCaja(
 
   const limpio = busqueda.trim();
   if (!limpio) {
-    return { ok: false, error: "Ingresá DNI o número de socio." };
+    return { ok: true, clientes: [] };
   }
 
   const supabase = getSupabaseAdmin();
-  const dni = normalizarDni(limpio);
+  const soloDigitos = limpio.replace(/^#/, "").replace(/\D/g, "");
+  const esSoloNumero = /^\s*#?\d+\s*$/.test(limpio) && soloDigitos.length > 0;
 
-  const query = dni
-    ? supabase
-        .from("clientes")
-        .select(CAMPOS_CLIENTE_CAJA)
-        .eq("dni", dni)
-        .maybeSingle()
-    : supabase
-        .from("clientes")
-        .select(CAMPOS_CLIENTE_CAJA)
-        .eq("codigo_socio", Number(limpio))
-        .maybeSingle();
+  if (esSoloNumero) {
+    const dniNorm = normalizarDni(soloDigitos);
+    const codNum = Number(soloDigitos);
 
-  const { data, error } = await query;
-  if (error || !data) {
-    return { ok: false, error: "No se encontró el socio." };
+    const { data: porDni } = await supabase
+      .from("clientes")
+      .select(CAMPOS_CLIENTE_CAJA)
+      .ilike("dni", `${dniNorm}%`)
+      .limit(12);
+
+    const { data: porCodigo } =
+      Number.isSafeInteger(codNum) && codNum > 0
+        ? await supabase
+            .from("clientes")
+            .select(CAMPOS_CLIENTE_CAJA)
+            .eq("codigo_socio", codNum)
+            .limit(12)
+        : { data: [] };
+
+    const mapa = new Map<string, ClienteResumen>();
+    for (const row of [...(porDni ?? []), ...(porCodigo ?? [])]) {
+      mapa.set(row.id, mapearClienteCaja(row));
+    }
+
+    const resultados = Array.from(mapa.values());
+    if (resultados.length === 0) {
+      return { ok: false, error: "No se encontró el socio." };
+    }
+    return { ok: true, clientes: resultados };
   }
 
-  return { ok: true, cliente: mapearClienteCaja(data) };
+  const tokens = normalizarTextoLax(limpio).split(" ").filter(Boolean);
+  if (tokens.length === 0) {
+    return { ok: true, clientes: [] };
+  }
+
+  // Traemos un lote acotado y filtramos sin tildes para que "Elias" encuentre "Elías"
+  const { data, error } = await supabase
+    .from("clientes")
+    .select(CAMPOS_CLIENTE_CAJA)
+    .order("codigo_socio", { ascending: true })
+    .limit(300);
+
+  if (error || !data) {
+    return { ok: false, error: "No se pudo consultar socios." };
+  }
+
+  const filtrados = data
+    .map(mapearClienteCaja)
+    .filter((cli) => {
+      const nombreCompleto = normalizarTextoLax(
+        `${cli.nombre} ${cli.apellido} ${cli.dni} ${cli.codigo_socio}`
+      );
+      return tokens.every((tok) => nombreCompleto.includes(tok));
+    })
+    .slice(0, 15);
+
+  if (filtrados.length === 0) {
+    return { ok: false, error: "No se encontró ningún socio con ese nombre." };
+  }
+
+  return { ok: true, clientes: filtrados };
+}
+
+export async function buscarClienteAdminCaja(
+  busqueda: string
+): Promise<{ ok: boolean; cliente?: ClienteResumen; error?: string }> {
+  const res = await buscarClientesAdminCaja(busqueda);
+  if (!res.ok || !res.clientes || res.clientes.length === 0) {
+    return { ok: false, error: res.error || "No se encontró el socio." };
+  }
+  return { ok: true, cliente: res.clientes[0] };
 }
 
 export async function resolverPedidoQrCaja(payload: string): Promise<{
@@ -117,7 +184,6 @@ export async function resolverPedidoQrCaja(payload: string): Promise<{
   }
 
   const supabase = getSupabaseAdmin();
-
   const { data: productosDb } = await supabase
     .from("productos")
     .select("id, nombre, precio")
@@ -141,9 +207,7 @@ export async function resolverPedidoQrCaja(payload: string): Promise<{
       .select(CAMPOS_CLIENTE_CAJA)
       .eq("qr_token", tokenSocio)
       .maybeSingle();
-    if (cli) {
-      cliente = mapearClienteCaja(cli);
-    }
+    if (cli) cliente = mapearClienteCaja(cli);
   }
 
   return {
@@ -164,6 +228,7 @@ export async function registrarMovimientoCaja(input: {
   puntos: number;
   medioPago: string;
   nota?: string;
+  idempotencyKey?: string;
 }): Promise<{
   ok: boolean;
   nuevoSaldo?: number;
@@ -176,56 +241,142 @@ export async function registrarMovimientoCaja(input: {
   }
 
   const supabase = getSupabaseAdmin();
-
-  const { data: cli, error: errCli } = await supabase
-    .from("clientes")
-    .select("id, puntos_actuales, puntos_historico")
-    .eq("id", input.clienteId)
-    .single();
-
-  if (errCli || !cli) {
-    return { ok: false, error: "Socio no encontrado." };
-  }
-
-  const saldoActual = Math.max(0, Number(cli.puntos_actuales) || 0);
-  const historicoActual = Math.max(
-    saldoActual,
-    Number(cli.puntos_historico ?? saldoActual) || 0
+  const { data, error } = await supabase.rpc(
+    "registrar_movimiento_caja_atomico",
+    {
+      p_cliente_id: input.clienteId,
+      p_tipo: input.tipo,
+      p_monto_ars: input.montoArs,
+      p_puntos: input.puntos,
+      p_medio_pago: input.medioPago,
+      p_nota: input.nota || null,
+      p_idempotency_key: input.idempotencyKey || null,
+    }
   );
 
-  if (input.tipo === "canje" && saldoActual < 100) {
-    return { ok: false, error: "El socio no tiene suficientes puntos." };
+  if (error) {
+    if (error.message?.includes("PUNTOS_INSUFICIENTES")) {
+      return { ok: false, error: "El socio no tiene suficientes puntos." };
+    }
+    if (error.message?.includes("SOCIO_NO_ENCONTRADO")) {
+      return { ok: false, error: "Socio no encontrado." };
+    }
+    return {
+      ok: false,
+      error: `No se pudo registrar el movimiento (${error.message}).`,
+    };
   }
 
-  const nuevoSaldo = Math.max(0, saldoActual + input.puntos);
-  const incrementoHistorico =
-    input.tipo === "compra" && input.puntos > 0 ? input.puntos : 0;
-  const nuevoHistorico = historicoActual + incrementoHistorico;
+  const row = Array.isArray(data) ? data[0] : data;
+  return {
+    ok: true,
+    nuevoSaldo: Number(row?.nuevo_saldo ?? 0),
+    nuevoHistorico: Number(row?.nuevo_historico ?? 0),
+  };
+}
 
-  const { error: errMov } = await supabase.from("movimientos_puntos").insert({
-    cliente_id: cli.id,
-    tipo: input.tipo,
-    monto_ars: input.montoArs,
-    puntos: input.puntos,
-    medio_pago: input.medioPago,
-    nota: input.nota || null,
+export async function ajustarPuntosSocioAdmin(input: {
+  clienteId: string;
+  deltaPuntos: number;
+  afectarHistorico: boolean;
+  motivo?: string;
+  idempotencyKey?: string;
+}): Promise<{
+  ok: boolean;
+  nuevoSaldo?: number;
+  nuevoHistorico?: number;
+  error?: string;
+}> {
+  const autorizado = await verificarSesionAdmin();
+  if (!autorizado) {
+    return { ok: false, error: "Sesión de caja no autorizada." };
+  }
+
+  const delta = Math.trunc(Number(input.deltaPuntos));
+  if (!Number.isFinite(delta) || delta === 0) {
+    return {
+      ok: false,
+      error: "Ingresá una cantidad distinta de 0 (positiva o negativa).",
+    };
+  }
+
+  const supabase = getSupabaseAdmin();
+  const { data, error } = await supabase.rpc("ajustar_puntos_admin_atomico", {
+    p_cliente_id: input.clienteId,
+    p_delta_puntos: delta,
+    p_afectar_historico: Boolean(input.afectarHistorico),
+    p_motivo: input.motivo?.trim() || "Ajuste manual desde caja",
+    p_idempotency_key: input.idempotencyKey || null,
   });
 
-  if (errMov) {
-    return { ok: false, error: "No se pudo registrar el movimiento." };
+  if (error) {
+    if (error.message?.includes("SOCIO_NO_ENCONTRADO")) {
+      return { ok: false, error: "Socio no encontrado." };
+    }
+    return {
+      ok: false,
+      error: `No se pudo ajustar los puntos (${error.message}).`,
+    };
   }
 
-  const { error: errUpd } = await supabase
-    .from("clientes")
-    .update({
-      puntos_actuales: nuevoSaldo,
-      puntos_historico: nuevoHistorico,
-    })
-    .eq("id", cli.id);
+  const row = Array.isArray(data) ? data[0] : data;
+  return {
+    ok: true,
+    nuevoSaldo: Number(row?.nuevo_saldo ?? 0),
+    nuevoHistorico: Number(row?.nuevo_historico ?? 0),
+  };
+}
 
-  if (errUpd) {
-    return { ok: false, error: "No se pudo actualizar el saldo." };
+export async function obtenerResumenCajaHoy(): Promise<{
+  ok: boolean;
+  resumen?: {
+    totalHoy: number;
+    efectivoHoy: number;
+    bancoProvinciaHoy: number;
+    comprasCount: number;
+    canjesCount: number;
+  };
+}> {
+  const autorizado = await verificarSesionAdmin();
+  if (!autorizado) return { ok: false };
+
+  const supabase = getSupabaseAdmin();
+  const inicioDia = new Date();
+  inicioDia.setHours(0, 0, 0, 0);
+
+  const { data, error } = await supabase
+    .from("movimientos_puntos")
+    .select("tipo, monto_ars, medio_pago")
+    .gte("creado_en", inicioDia.toISOString());
+
+  if (error || !data) return { ok: false };
+
+  let totalHoy = 0;
+  let efectivoHoy = 0;
+  let bancoProvinciaHoy = 0;
+  let comprasCount = 0;
+  let canjesCount = 0;
+
+  for (const m of data) {
+    const monto = Number(m.monto_ars) || 0;
+    if (m.tipo === "canje") {
+      canjesCount += 1;
+    } else if (m.tipo !== "ajuste_admin") {
+      comprasCount += 1;
+      totalHoy += monto;
+      if (m.medio_pago === "efectivo") efectivoHoy += monto;
+      if (m.medio_pago === "banco_provincia") bancoProvinciaHoy += monto;
+    }
   }
 
-  return { ok: true, nuevoSaldo, nuevoHistorico };
+  return {
+    ok: true,
+    resumen: {
+      totalHoy,
+      efectivoHoy,
+      bancoProvinciaHoy,
+      comprasCount,
+      canjesCount,
+    },
+  };
 }
